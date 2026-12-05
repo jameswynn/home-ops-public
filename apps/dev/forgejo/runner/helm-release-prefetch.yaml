@@ -1,0 +1,271 @@
+---
+# yaml-language-server: $schema=https://raw.githubusercontent.com/bjw-s/helm-charts/main/charts/other/app-template/schemas/helmrelease-helm-v2.schema.json
+# Small runner dedicated to .forgejo/workflows/image-prefetch.yaml (label `prefetch`, 4
+# slots), so prefetch never waits behind long CI jobs on the main runner. Same shape as
+# helm-release.yaml (UUID+token config init, dind sidecar, prune sidecar), trimmed for a
+# job that builds nothing: no BuildKit GC, no persistent runner data, short timeouts.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: &app forgejo-runner-prefetch
+  namespace: dev
+spec:
+  interval: 5m
+  # Same app-template OCIRepository as the main runner.
+  chartRef:
+    kind: OCIRepository
+    name: forgejo-runner
+  install:
+    timeout: 10m
+    remediation:
+      retries: 3
+  upgrade:
+    timeout: 10m
+    remediation:
+      retries: 3
+  dependsOn:
+    - name: forgejo
+      namespace: dev
+  values:
+    global:
+      createDefaultServiceAccount: false
+    defaultPodOptions:
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      # Outlasts runner.shutdown_timeout (10m, resources/config-prefetch.yaml) plus
+      # dockerd's teardown, so a rollout lets running prefetch jobs finish.
+      terminationGracePeriodSeconds: 720
+      # Lets the dind preStop see the runner process (pgrep).
+      shareProcessNamespace: true
+      # The workflow downloads an amd64 flate binary.
+      nodeSelector:
+        kubernetes.io/arch: amd64
+    service:
+      main:
+        controller: main
+        enabled: false
+    controllers:
+      main:
+        type: statefulset
+        replicas: 1
+        # Generated ConfigMaps carry no name hash (kustomization.yaml), so reloader
+        # rolls the pod on config changes.
+        annotations:
+          reloader.stakater.com/auto: "true"
+        initContainers:
+          # Appends the secret-derived server block to the declarative config. See the
+          # same initContainer in helm-release.yaml for why (and for the `$$` escapes).
+          config:
+            image: &image
+              repository: code.forgejo.org/forgejo/runner
+              tag: 13.3.0
+              pullPolicy: IfNotPresent
+            securityContext:
+              runAsUser: 1000
+              runAsGroup: 1000
+            command:
+              - sh
+              - -c
+              - |
+                set -e
+                umask 077
+                cp /config/config-prefetch.yaml /data/runner-config.yml
+                cat >> /data/runner-config.yml <<EOF
+
+                server:
+                  connections:
+                    forgejo:
+                      url: "$${FORGEJO_INSTANCE_URL}"
+                      uuid: "$${RUNNER_UUID}"
+                      token: "$${RUNNER_TOKEN}"
+                EOF
+                echo "Wrote /data/runner-config.yml for $${FORGEJO_INSTANCE_URL}"
+            env:
+              # In-cluster service: keeps CI off the public path (see helm-release.yaml).
+              - name: FORGEJO_INSTANCE_URL
+                value: http://forgejo-http.dev.svc.cluster.local:3000
+              - name: RUNNER_UUID
+                valueFrom:
+                  secretKeyRef:
+                    name: *app
+                    key: UUID
+              - name: RUNNER_TOKEN
+                valueFrom:
+                  secretKeyRef:
+                    name: *app
+                    key: TOKEN
+        containers:
+          main:
+            securityContext:
+              runAsUser: 1000
+              runAsGroup: 1000
+            image: *image
+            # Wait for dind's certs AND its port; the certs appear before dockerd listens.
+            command:
+              - sh
+              - -c
+              - |
+                until [ -f /certs/client/cert.pem ] && nc -z localhost 2376; do
+                  echo "waiting for docker daemon..."
+                  sleep 2
+                done
+                exec forgejo-runner daemon --config /data/runner-config.yml
+            env:
+              - name: DOCKER_HOST
+                value: tcp://localhost:2376
+              - name: DOCKER_CERT_PATH
+                value: /certs/client
+              - name: DOCKER_TLS_VERIFY
+                value: "1"
+            # CLAUDE.md memory rule: no history yet, so the 128Mi/256Mi starting point.
+            resources:
+              requests:
+                memory: 128Mi
+                cpu: 10m
+                ephemeral-storage: 50Mi
+              limits:
+                memory: 256Mi
+                ephemeral-storage: 200Mi
+          daemon:
+            image:
+              repository: mirror.gcr.io/docker
+              tag: 29.10.1-dind
+            securityContext:
+              privileged: true
+              runAsUser: 0
+            # Hold dockerd until the runner has drained and exited (bounded by the
+            # grace period: 132 x 5s = 11m).
+            lifecycle:
+              preStop:
+                exec:
+                  command:
+                    - sh
+                    - -c
+                    - |
+                      i=0
+                      while [ $$i -lt 132 ]; do
+                        pgrep -x forgejo-runner >/dev/null || exit 0
+                        sleep 5
+                        i=$$((i + 1))
+                      done
+            # Own address pool so leaked WORKFLOW-* networks can't exhaust the default
+            # one (see helm-release.yaml).
+            args:
+              - --default-address-pool
+              - base=10.200.0.0/16,size=24
+            env:
+              - name: DOCKER_TLS_CERTDIR
+                value: /certs
+            # All job containers run in this cgroup. Measured 2026-11-27: flate with the
+            # workflow's GOMEMLIMIT=700MiB/FLATE_CONCURRENCY=4 peaks at ~0.8 GB on both a
+            # 1-commit and a 60-commit diff, so 4Gi covers capacity 4.
+            # Limit > 2x request on purpose (CLAUDE.md burst exception): the request is
+            # idle dockerd (~120Mi); the limit is only reached while jobs run, and they
+            # are short. Reserving 4Gi would hold a node's memory for an idle runner.
+            resources:
+              requests:
+                memory: 256Mi
+                cpu: 10m
+                ephemeral-storage: 100Mi
+              limits:
+                memory: 4Gi
+                ephemeral-storage: 500Mi
+          # Image/container GC: jobs killed mid-run leave FORGEJO-ACTIONS-TASK-*
+          # containers (and their volumes) behind. Runner timeout is 1h, so 2h never
+          # touches a live job. Nothing is built here, so no build-cache pruning.
+          prune:
+            image:
+              repository: mirror.gcr.io/docker
+              tag: 29.10.1-cli
+            securityContext:
+              runAsUser: 1000
+              runAsGroup: 1000
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop: ["ALL"]
+            command:
+              - sh
+              - -c
+              - |
+                until docker info >/dev/null 2>&1; do sleep 10; done
+                while true; do
+                  sleep 21600
+                  docker image prune -f
+                  docker container prune -f --filter until=2h
+                  docker volume prune -af
+                  docker system df
+                done
+            env:
+              - name: DOCKER_HOST
+                value: tcp://localhost:2376
+              - name: DOCKER_CERT_PATH
+                value: /certs/client
+              - name: DOCKER_TLS_VERIFY
+                value: "1"
+            resources:
+              requests:
+                memory: 64Mi
+                cpu: 5m
+                ephemeral-storage: 10Mi
+              limits:
+                memory: 128Mi
+                ephemeral-storage: 50Mi
+
+    persistence:
+      docker-certs:
+        enabled: true
+        type: emptyDir
+        sizeLimit: 100Mi
+        globalMounts:
+          - path: /certs
+      # Holds the job image (~2.5 GB extracted) and per-job checkouts. Persistent so a
+      # pod restart doesn't re-pull the job image; local-path doesn't enforce size.
+      docker-data:
+        enabled: true
+        accessMode: ReadWriteOnce
+        storageClass: local-path
+        size: 15Gi
+        advancedMounts:
+          main:
+            daemon:
+              - path: /var/lib/docker
+      # Only the generated runner-config.yml and .runner live here; cache is off.
+      runner-data:
+        enabled: true
+        type: emptyDir
+        sizeLimit: 100Mi
+        advancedMounts:
+          main:
+            config:
+              - path: /data
+            main:
+              - path: /data
+      config:
+        enabled: true
+        type: configMap
+        name: forgejo-runner-prefetch-configmap
+        advancedMounts:
+          main:
+            config:
+              - path: /config
+      # Pull the job image through zot, same mirrors as the main runner.
+      registry-mirrors:
+        enabled: true
+        type: configMap
+        name: forgejo-runner-registry-mirrors
+        items:
+          - key: registry-docker.io.toml
+            path: docker.io/hosts.toml
+          - key: registry-ghcr.io.toml
+            path: ghcr.io/hosts.toml
+          - key: registry-quay.io.toml
+            path: quay.io/hosts.toml
+          - key: registry-mirror.gcr.io.toml
+            path: mirror.gcr.io/hosts.toml
+        advancedMounts:
+          main:
+            daemon:
+              - path: /etc/docker/certs.d
+                readOnly: true

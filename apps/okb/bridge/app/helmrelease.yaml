@@ -1,0 +1,200 @@
+---
+# yaml-language-server: $schema=https://raw.githubusercontent.com/bjw-s/helm-charts/main/charts/other/app-template/schemas/helmrelease-helm-v2.schema.json
+#
+# CouchDB ⇄ /data/vault ⇄ forge.wynning.tech/james/personal-okb
+#
+#   bridge    livesync-bridge: decrypts the LiveSync database into a plain
+#             working tree and pushes local file changes back into CouchDB
+#   git-sync  commits that tree once it has been quiet for 5 minutes, rebases
+#             onto the remote and pushes; pulls every 5 minutes, and the
+#             bridge carries pulled changes into CouchDB. The only git writer.
+#
+# First boot: the git-init initContainer clones the repo into the empty
+# volume, so the working tree starts out equal to git HEAD.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: &app okb-bridge
+spec:
+  interval: 30m
+  chartRef:
+    kind: OCIRepository
+    name: *app
+  values:
+    defaultPodOptions:
+      imagePullSecrets:
+        - name: forge-wynning-tech-creds
+
+    controllers:
+      okb-bridge:
+        # Single writer to a single RWO volume and a single git branch.
+        replicas: 1
+        strategy: Recreate
+        annotations:
+          reloader.stakater.com/auto: "true"
+
+        pod:
+          securityContext:
+            # Both containers write the same tree; same UID keeps file
+            # ownership uniform (the bridge image runs as 65534).
+            runAsUser: 65534
+            runAsGroup: 65534
+            runAsNonRoot: true
+            fsGroup: 65534
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile:
+              type: RuntimeDefault
+
+        initContainers:
+          git-init:
+            image: &gitImage
+              repository: docker.io/alpine/git
+              tag: v2.54.1@sha256:27279f417b0d0f6267fe22468fb12ecc2dd84783e6b44a6642d1c31f61e174b7
+            command: [/bin/sh, /scripts/git-sync.sh, init]
+            env: &gitEnv
+              GIT_URL: https://forge.wynning.tech/james/personal-okb.git
+              GIT_BRANCH: main
+              FORGEJO_USER: james
+              FORGEJO_TOKEN:
+                valueFrom:
+                  secretKeyRef:
+                    name: *app
+                    key: FORGEJO_TOKEN
+              VAULT: /data/vault
+              HOME: /tmp/home
+            securityContext: &securityContext
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                  - ALL
+            resources: &gitResources
+              requests:
+                cpu: 10m
+              limits:
+                memory: 256Mi
+
+        containers:
+          bridge:
+            image:
+              # Built in forge.wynning.tech/james/containers (apps/livesync-bridge).
+              # Upstream has no releases: the tag is the upstream commit.
+              repository: forge.wynning.tech/james/livesync-bridge
+              tag: 1c252305bbddcacd200b8560d3bb786afe0906e9
+            # The bridge can lose its local DB handle and then fail to decrypt
+            # every incoming document while its event loop (and heartbeat)
+            # stays healthy; only a restart recovers it. Its output is piped
+            # through awk, which drops /tmp/lsb-wedged once decrypt errors have
+            # kept arriving (gaps under 2 min) for 10 min; the liveness probe
+            # fails on that file. A short CouchDB outage clears before 10 min.
+            # Keep 10 min above OkbBridgeCannotDecrypt's for: 5m (Loki rules in
+            # core/monitoring/loki/app/configmap.yaml) so every restart alerts.
+            # catatonit -g signals the whole group so deno sees SIGTERM.
+            command:
+              - /usr/bin/catatonit
+              - -g
+              - --
+              - /bin/sh
+              - -c
+              - |
+                set -o pipefail
+                rm -f /tmp/lsb-wedged
+                deno run -A --cached-only main.ts 2>&1 | awk '
+                  { print; fflush() }
+                  /Corrupted document|Decryption with HKDF failed|Failed to fetch synchronisation parameters/ {
+                    now = systime()
+                    if (now - last > 120) first = now
+                    last = now
+                    if (now - first >= 600) { printf "" > "/tmp/lsb-wedged"; close("/tmp/lsb-wedged") }
+                  }'
+            env:
+              TZ: ${CLUSTER_TZ}
+              LSB_CONFIG: /config/config.json
+              LSB_HEALTH_FILE: /tmp/lsb-health.json
+            securityContext: *securityContext
+            probes:
+              # The bridge serves nothing; it rewrites a heartbeat file every
+              # 10s, and a wedged event loop stops refreshing it. The awk filter
+              # above creates /tmp/lsb-wedged on sustained decrypt failures.
+              liveness:
+                enabled: true
+                custom: true
+                spec:
+                  exec:
+                    command:
+                      - /bin/sh
+                      - -c
+                      - test -n "$(find /tmp/lsb-health.json -mmin -2 2>/dev/null)" && test ! -e /tmp/lsb-wedged
+                  initialDelaySeconds: 60
+                  periodSeconds: 30
+                  failureThreshold: 3
+              readiness:
+                enabled: false
+              startup:
+                enabled: false
+            # Memory from 14d of Prometheus data: p95 86Mi, peak 144Mi.
+            resources:
+              requests:
+                cpu: 25m
+                memory: 128Mi
+              limits:
+                memory: 256Mi
+
+          git-sync:
+            image: *gitImage
+            command: [/bin/sh, /scripts/git-sync.sh, sync]
+            env:
+              <<: *gitEnv
+              QUIET_MINUTES: "5"
+              PULL_SECONDS: "300"
+            securityContext: *securityContext
+            probes:
+              liveness:
+                enabled: false
+              readiness:
+                enabled: false
+              startup:
+                enabled: false
+            resources: *gitResources
+
+    persistence:
+      data:
+        existingClaim: *app
+        advancedMounts:
+          okb-bridge:
+            git-init:
+              - path: /data
+            git-sync:
+              - path: /data
+            bridge:
+              - path: /data
+              # CouchDB resume checkpoints and known-file state. Losing it
+              # forces a full rescan, so it lives on the volume.
+              - path: /deno-dir/location_data
+                subPath: bridge-state
+      config:
+        type: secret
+        name: *app
+        advancedMounts:
+          okb-bridge:
+            bridge:
+              - path: /config/config.json
+                subPath: config.json
+                readOnly: true
+      scripts:
+        type: configMap
+        name: okb-bridge-scripts
+        defaultMode: 0555
+        advancedMounts:
+          okb-bridge:
+            git-init:
+              - path: /scripts
+                readOnly: true
+            git-sync:
+              - path: /scripts
+                readOnly: true
+      tmp:
+        type: emptyDir
+        sizeLimit: 64Mi
+        globalMounts:
+          - path: /tmp

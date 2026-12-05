@@ -1,0 +1,104 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/bjw-s-labs/helm-charts/main/charts/other/app-template/schemas/helmrelease-helm-v2.schema.json
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: &app ai-digest
+spec:
+  interval: 30m
+  chartRef:
+    kind: OCIRepository
+    name: *app
+  values:
+    controllers:
+      ai-digest:
+        type: cronjob
+        cronjob:
+          # 06:00 local, daily. A run takes a few minutes (collect, embed, score).
+          schedule: "0 6 * * *"
+          timeZone: &tz ${CLUSTER_TZ}
+          concurrencyPolicy: Forbid
+          successfulJobsHistory: 1
+          failedJobsHistory: 3
+          # One retry: a failed run leaves its articles queued (ai-digest #15),
+          # and tomorrow's run picks them up anyway.
+          backoffLimit: 1
+        pod:
+          priorityClassName: batch-low
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile:
+              type: RuntimeDefault
+        containers:
+          app:
+            image:
+              # Set by Flux image automation (imageautomation.yaml).
+              repository: forge.wynning.tech/james/ai-digest # {"$imagepolicy": "ai:ai-digest:name"}
+              tag: v0.2.0-rc.2 # {"$imagepolicy": "ai:ai-digest:tag"}
+              pullPolicy: IfNotPresent
+            args: ["run"]
+            env:
+              TZ: *tz
+              AI_DIGEST_CONFIG: /etc/ai-digest/config.yaml
+              AI_DIGEST_OPENAI_BASE_URL: http://litellm.ai.svc.cluster.local:4000/v1
+              # No token needed; reached through the internal gateway (ai-egress allows it).
+              AI_DIGEST_SEARXNG_URL: https://search.${SECRET_INTERNAL_DOMAIN}
+              # The in-cluster relay (apps/comms/smtp-relay), as authentik uses:
+              # plain SMTP on 25, no login.
+              AI_DIGEST_SMTP_HOST: smtp.comms.svc.cluster.local
+              AI_DIGEST_SMTP_PORT: "25"
+              AI_DIGEST_SMTP_SECURITY: none
+              AI_DIGEST_OPENAI_API_KEY:
+                valueFrom:
+                  secretKeyRef:
+                    name: *app
+                    key: AI_DIGEST_OPENAI_API_KEY
+              TAVILY_API_KEY:
+                valueFrom:
+                  secretKeyRef:
+                    name: *app
+                    key: TAVILY_API_KEY
+                    # Not needed here: the relay takes no login and SearXNG is off. To add
+                    # AI_DIGEST_SMTP_PASSWORD or AI_DIGEST_SEARXNG_TOKEN, put the field in the
+                    # Bitwarden item and add a secretKeyRef like the two above.
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                  - ALL
+            # No history yet: the new-workload default, to be resized after a week.
+            # No CPU limit by cluster policy.
+            resources:
+              requests:
+                cpu: 25m
+                memory: 128Mi
+              limits:
+                memory: 256Mi
+    defaultPodOptions:
+      imagePullSecrets:
+        - name: forge-wynning-tech-creds
+    persistence:
+      data:
+        existingClaim: *app
+        globalMounts:
+          - path: /data
+      config:
+        type: configMap
+        name: *app
+        items:
+          - key: config.yaml
+            path: config.yaml
+        globalMounts:
+          - path: /etc/ai-digest
+            readOnly: true
+      tmp:
+        type: emptyDir
+        sizeLimit: 64Mi
+        globalMounts:
+          - path: /tmp

@@ -1,0 +1,169 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/external-secrets.io/externalsecret_v1.json
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: kopia-b2-sync
+spec:
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: bitwarden-secrets-manager-sdk
+  target:
+    name: kopia-b2-sync
+    template:
+      data:
+        # Repository password: the same `volsync` item kopiur uses.
+        KOPIA_PASSWORD: "{{ .KOPIA_PASSWORD }}"
+        # B2 application key scoped to the one bucket (Bitwarden item `kopia-b2`).
+        KOPIA_B2_BUCKET: "{{ .KOPIA_B2_BUCKET }}"
+        KOPIA_B2_KEY_ID: "{{ .KOPIA_B2_KEY_ID }}"
+        KOPIA_B2_KEY: "{{ .KOPIA_B2_KEY }}"
+  refreshInterval: 15m
+  dataFrom:
+    - extract:
+        key: volsync
+    - extract:
+        key: kopia-b2
+---
+# Lets the wait-maintenance init container see kopiur's maintenance Jobs.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kopia-b2-sync
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kopia-b2-sync
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kopia-b2-sync
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kopia-b2-sync
+subjects:
+  - kind: ServiceAccount
+    name: kopia-b2-sync
+    namespace: kopiur-system
+---
+# yaml-language-server: $schema=https://raw.githubusercontent.com/yannh/kubernetes-json-schema/master/master-standalone-strict/cronjob-batch-v1.json
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: kopia-b2-sync
+spec:
+  # 19:30 UTC, between kopiur maintenance runs (pinned to UTC in
+  # clusterrepository.yaml): quick runs hourly 00-19 UTC (+0-15m jitter), full
+  # 02:00 UTC +1h. The wait-maintenance init container also holds the sync while
+  # any maintenance Job is still running, and activeDeadlineSeconds stops it by
+  # 23:00, an hour before the next quick run can start, so `--delete` never races
+  # maintenance deleting blobs. Also clear of kured's window and the rclone ->
+  # B2 jobs. Hourly kopiur backups never stop; sync-to only copies blobs that
+  # already exist, and blobs are immutable, so a concurrent backup lands in the
+  # next run.
+  schedule: "30 19 * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      # 3.5h: ends by 23:00 UTC, before the 00:00 quick maintenance (+0-15m
+      # jitter). A daily delta takes minutes; the ~53 GB seed is started by hand
+      # at the same time of day (see operations.md) and fits.
+      activeDeadlineSeconds: 12600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: kopia-b2-sync
+        spec:
+          restartPolicy: Never
+          serviceAccountName: kopia-b2-sync
+          nodeSelector:
+            kubernetes.io/arch: amd64
+          # The NFS export is owned by 1000:1000 (see ClusterRepository nas).
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          initContainers:
+            - name: wait-maintenance
+              # Same image as the longhorn replica-reaper: kubectl + jq + sh.
+              image: docker.io/alpine/k8s:1.37.3@sha256:13dc944ef9f90986517337e9145e0f25457a825ff2b5c285e06252542326e5aa
+              command: ["/bin/sh", "/opt/sync/wait-maintenance.sh"]
+              env:
+                - name: HOME
+                  value: /tmp
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 64Mi
+                limits:
+                  memory: 64Mi
+              volumeMounts:
+                - name: script
+                  mountPath: /opt/sync
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+          containers:
+            - name: sync
+              image: docker.io/kopia/kopia:0.23.1@sha256:89fd95ee2942880ca00eae964266958a394421ddbdf69bca62e38afc55f5900e
+              command: ["/bin/sh", "/opt/sync/b2-sync.sh"]
+              envFrom:
+                - secretRef:
+                    name: kopia-b2-sync
+              env:
+                - name: HOME
+                  value: /tmp
+                # The bucket's S3 endpoint (B2 region us-west-004), from
+                # b2_authorize_account's s3ApiUrl. Not a secret.
+                - name: KOPIA_B2_S3_ENDPOINT
+                  value: s3.us-west-004.backblazeb2.com
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 1Gi
+                limits:
+                  memory: 1Gi
+              volumeMounts:
+                - name: repo
+                  mountPath: /repo
+                  readOnly: true
+                - name: script
+                  mountPath: /opt/sync
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: repo
+              nfs:
+                server: ${SECRET_NAS_URL}
+                path: /volume1/kopia
+                readOnly: true
+            - name: script
+              configMap:
+                name: kopia-b2-sync
+            - name: tmp
+              emptyDir:
+                sizeLimit: 2Gi

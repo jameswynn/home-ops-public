@@ -1,0 +1,47 @@
+---
+# ai-digest's config (ai-digest config.example.yaml documents every key). No
+# secrets: API keys come from the ai-digest Secret as env vars. Mounted as a
+# directory (items, not subPath), so an edit reaches the next run.
+# ${SECRET_*} are Flux cluster-secrets substitutions.
+# yaml-language-server: $schema=https://json.schemastore.org/configmap.json
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ai-digest
+data:
+  config.yaml: |
+    models:
+      openai: claude-haiku
+      embedding: bge-m3
+    sources:
+      tavily:
+        queries:
+          - AI coding assistants and developer tools
+          - LLM agents for software engineering
+        days: 3
+      searxng:
+        enabled: true
+        queries:
+          - AI coding assistants and developer tools
+          - LLM agents for software engineering
+        categories: [news]
+        days: 3
+      rss:
+        enabled: true
+        feeds:
+          - https://github.blog/feed/
+          - {url: https://simonwillison.net/atom/everything/, name: Simon Willison}
+        days: 3
+    scoring:
+      interests: |
+        AI coding assistants and agents, code review automation, LLM evaluation for
+        software tasks, developer tooling. Less interested in funding news.
+    output:
+      dir: /data/digests
+    delivery:
+      mode: smtp
+    smtp:
+      sender: digest@${SECRET_ROOT_DOMAIN}
+      recipients:
+        - ${SECRET_ADMIN_EMAIL}
+      from_name: AI Digest

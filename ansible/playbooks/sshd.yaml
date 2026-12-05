@@ -1,0 +1,105 @@
+---
+# sshd key-exchange policy for the k3s nodes and heimdall: refuse classical key
+# exchange, so a session can only be set up with a hybrid post-quantum algorithm
+# and cannot be recorded now and decrypted later.
+#
+# The drop-in removes algorithms rather than listing the ones to keep. One file
+# then works on every OpenSSH here (8.9, 9.6, 9.9) and picks up mlkem768 on its
+# own when a node is upgraded: what is left is sntrup761 on the 22.04/24.04
+# nodes and sntrup761 + mlkem768 on heimdall.
+#
+# Every client must already offer one of those. Checked 2026-12-04:
+#   - workstations: PQ-only KexAlgorithms in ~/.ssh/config
+#   - heimdall's deploy job (.forgejo/workflows/deploy-doco-cd-vps.yaml):
+#     OpenSSH 9.6 in the runner image, negotiates sntrup761
+# An OpenSSH client older than 8.5 can no longer connect.
+#
+# Lockout safety. heimdall's sshd is socket-activated, so the file takes effect
+# on the next connection, with no reload to hold it back. Hence: the resulting
+# list is computed and checked BEFORE the file is written, one host at a time,
+# and each host must accept a brand-new connection before the next one starts.
+# Run it with a second session to the host already open.
+#
+#   task ansible:sshd                       # all nodes, then heimdall
+#   task ansible:sshd -- --limit nidavellir # one host first
+#   task ansible:sshd -- --check --diff     # preview
+- hosts: master:worker:vps
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  vars:
+    sshd_kex_dropin: /etc/ssh/sshd_config.d/10-pq-kex.conf
+    sshd_kex_remove: "-curve25519*,ecdh-*,diffie-hellman-*"
+  tasks:
+    - name: sshd | Compute the key-exchange list this policy would leave
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/sshd
+          - -T
+          - -o
+          - "KexAlgorithms={{ sshd_kex_remove }}"
+      register: sshd_kex_preview
+      changed_when: false
+      check_mode: false
+
+    - name: sshd | That list is non-empty and post-quantum only
+      vars:
+        kex: >-
+          {{ (sshd_kex_preview.stdout_lines
+              | select('match', '^kexalgorithms ') | first | default('kexalgorithms '))
+             .split(' ', 1)[1].split(',') | select | list }}
+      ansible.builtin.assert:
+        that:
+          - kex | length > 0
+          - kex | reject('search', 'sntrup761|mlkem') | list | length == 0
+        fail_msg: "Refusing to write {{ sshd_kex_dropin }}: it would leave {{ kex }}"
+        success_msg: "Would leave: {{ kex | join(', ') }}"
+
+    - name: sshd | Drop-ins are loaded
+      ansible.builtin.command: grep -Eq '^\s*Include\s+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config
+      changed_when: false
+      check_mode: false
+
+    - name: sshd | Post-quantum key exchange only
+      ansible.builtin.copy:
+        dest: "{{ sshd_kex_dropin }}"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by ansible/playbooks/sshd.yaml
+          KexAlgorithms {{ sshd_kex_remove }}
+        validate: /usr/sbin/sshd -t -f %s
+      register: sshd_kex_file
+
+    # Every run, not a handler: a run interrupted after the copy would leave the
+    # file in place and the daemon on its old config, and the next run would see
+    # an unchanged file and never notify. A reload is cheap and keeps sessions.
+    # try-: on a socket-activated host with no session open the service is not
+    # running and has nothing to reload; the next connection reads the file.
+    - name: sshd | Reload so the running daemon has the file
+      ansible.builtin.command: systemctl try-reload-or-restart ssh.service
+      changed_when: sshd_kex_file is changed
+
+    # Reads the files, not the daemon; the reload above is what ties the two
+    # together. Skipped by --check, where the file was not written.
+    - name: sshd | On-disk config resolves to post-quantum key exchange only
+      ansible.builtin.command: /usr/sbin/sshd -T
+      register: sshd_effective
+      changed_when: false
+      failed_when: >-
+        sshd_effective.rc != 0
+        or (sshd_effective.stdout_lines
+            | select('match', '^kexalgorithms ') | list | length) != 1
+        or (sshd_effective.stdout_lines
+            | select('match', '^kexalgorithms (sntrup761|mlkem)[^,]*(,(sntrup761|mlkem)[^,]*)*$')
+            | list | length) != 1
+
+    # ControlPersist would otherwise reuse the connection opened before the
+    # change and prove nothing.
+    - name: sshd | Drop the multiplexed connection
+      ansible.builtin.meta: reset_connection
+
+    - name: sshd | A new connection still gets in
+      ansible.builtin.ping:

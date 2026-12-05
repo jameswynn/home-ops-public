@@ -1,0 +1,37 @@
+---
+# Config for the image-prefetch runner (helm-release-prefetch.yaml). A dedicated runner so
+# .forgejo/workflows/image-prefetch.yaml never queues behind long CI on the main runner.
+# The prefetch job only renders manifests (flate) and issues manifest GETs to zot: no
+# builds, no Docker access from the job, no actions/cache.
+log:
+  level: info
+
+runner:
+  file: .runner
+  # Each job peaks at ~0.8 GB (flate with GOMEMLIMIT=700MiB, FLATE_CONCURRENCY=4, set
+  # in the workflow), so 4 slots fit the dind container's 4Gi limit.
+  capacity: 4
+  timeout: 1h
+  # Drain on SIGTERM; paired with terminationGracePeriodSeconds and the dind preStop
+  # hook in helm-release-prefetch.yaml. Prefetch jobs are short, so 10m is plenty.
+  shutdown_timeout: 10m
+  insecure: false
+  fetch_timeout: 5s
+  fetch_interval: 2s
+  # Must be set: the runner authenticates with a UUID+token pair and never registers,
+  # so there is no .runner file to inherit labels from. Only `prefetch`: this runner
+  # takes nothing but the image-prefetch job.
+  labels:
+    - prefetch:docker://ghcr.io/bjw-s-labs/forgejo-runner:ubuntu-24.04
+
+cache:
+  enabled: false
+
+container:
+  # Job containers share the pod's network, which reaches zot on the LAN.
+  network: "host"
+  enable_ipv6: false
+  privileged: false
+  valid_volumes: []
+  docker_host: ""
+  force_pull: false

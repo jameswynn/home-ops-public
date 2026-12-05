@@ -1,0 +1,129 @@
+---
+# yaml-language-server: $schema=https://raw.githubusercontent.com/bjw-s-labs/helm-charts/main/charts/other/app-template/schemas/helmrelease-helm-v2.schema.json
+# Nightly rclone mirror of one S3 bucket (Garage or MinIO) to Backblaze B2.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: ${APP}-bucket-backup
+spec:
+  chartRef:
+    kind: OCIRepository
+    name: ${APP}-bucket-backup
+  interval: 30m
+  values:
+    controllers:
+      bucket-backup:
+        type: cronjob
+
+        cronjob:
+          # No spec.timeZone, so the schedule is read in the controller-manager's
+          # local time (America/Chicago). Keep it >=1h clear of longhorn's
+          # filesystem-trim (0 8): combined I/O there has stalled etcd before.
+          schedule: '${BUCKET_BACKUP_SCHEDULE:=0 7 * * *}'
+          successfulJobsHistory: 3
+          backoffLimit: 0
+          concurrencyPolicy: Forbid
+          failedJobsHistory: 3
+        pod:
+          nodeSelector:
+            kubernetes.io/arch: amd64
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+
+        containers:
+          app:
+            image:
+              repository: ghcr.io/rclone/rclone
+              tag: 1.76.0
+            command:
+              - /bin/sh
+              - /bucket-backup/backup.sh
+              - ${BUCKET_BACKUP_SOURCE_BUCKET}
+              - ${BUCKET_BACKUP_DESTINATION_BUCKET}
+            env:
+              RCLONE_CONFIG_SOURCE_TYPE: s3
+              RCLONE_CONFIG_SOURCE_ENV_AUTH: "false"
+              RCLONE_CONFIG_SOURCE_FORCE_PATH_STYLE: "true"
+              # Garage by default. A consumer can point these at another S3
+              # store (longhorn → MinIO); `${SECRET_*}` in an override expands
+              # because the parent Kustomization substitutes ks.yaml itself.
+              RCLONE_CONFIG_SOURCE_PROVIDER: "${BUCKET_BACKUP_SOURCE_PROVIDER:=Other}"
+              RCLONE_CONFIG_SOURCE_REGION: "${BUCKET_BACKUP_SOURCE_REGION:=garage}"
+              RCLONE_CONFIG_SOURCE_ENDPOINT: "${BUCKET_BACKUP_SOURCE_ENDPOINT:=https://${SECRET_GARAGE_URL}}"
+              # Source keys come from a Secret that already exists in the
+              # namespace. Key names default to what a GarageKey's generated
+              # Secret contains.
+              RCLONE_CONFIG_SOURCE_ACCESS_KEY_ID:
+                valueFrom:
+                  secretKeyRef:
+                    name: ${BUCKET_BACKUP_SOURCE_SECRET}
+                    key: ${BUCKET_BACKUP_SOURCE_ACCESS_KEY_FIELD:=access-key-id}
+              RCLONE_CONFIG_SOURCE_SECRET_ACCESS_KEY:
+                valueFrom:
+                  secretKeyRef:
+                    name: ${BUCKET_BACKUP_SOURCE_SECRET}
+                    key: ${BUCKET_BACKUP_SOURCE_SECRET_KEY_FIELD:=secret-access-key}
+              RCLONE_CONFIG_DESTINATION_TYPE: s3
+              RCLONE_CONFIG_DESTINATION_PROVIDER: Other
+              RCLONE_CONFIG_DESTINATION_ENV_AUTH: "false"
+              RCLONE_CONFIG_DESTINATION_FORCE_PATH_STYLE: "true"
+              RCLONE_CONFIG_DESTINATION_ENDPOINT: "${BUCKET_BACKUP_DESTINATION_ENDPOINT:=https://s3.us-west-004.backblazeb2.com}"
+              RCLONE_CONFIG_DESTINATION_ACCESS_KEY_ID:
+                valueFrom:
+                  secretKeyRef:
+                    name: ${APP}-bucket-backup
+                    key: DESTINATION_ACCESS_KEY
+              RCLONE_CONFIG_DESTINATION_SECRET_ACCESS_KEY:
+                valueFrom:
+                  secretKeyRef:
+                    name: ${APP}-bucket-backup
+                    key: DESTINATION_SECRET_KEY
+            probes:
+              liveness:
+                enabled: false
+              readiness:
+                enabled: false
+              startup:
+                enabled: false
+            # The mirror is network-bound (upload to B2): a flat CPU profile for
+            # the whole run. Measured: longhorn ~175m over 36-60m, postgresql
+            # ~8m over ~5m. Size BUCKET_BACKUP_CPU from the job's own runs. No CPU
+            # limit, per the cluster convention.
+            #
+            # Memory is Burstable per the cluster convention: request = 14d p95
+            # working set x1.25 on the ladder, limit = 2x request. rclone holds
+            # the --fast-list listing in memory, so it grows with object count.
+            # Defaults are the no-history starting point; size per consumer
+            # (longhorn peaked 677Mi, postgresql 224Mi, 14d to 2026-12-01).
+            resources:
+              requests:
+                memory: ${BUCKET_BACKUP_MEMORY:=128Mi}
+                cpu: ${BUCKET_BACKUP_CPU:=25m}
+                ephemeral-storage: 100Mi
+              limits:
+                memory: ${BUCKET_BACKUP_MEMORY_LIMIT:=256Mi}
+                ephemeral-storage: 1Gi
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                  - ALL
+
+    persistence:
+      tmp:
+        enabled: true
+        type: emptyDir
+        sizeLimit: 1Gi
+        globalMounts:
+          - path: /tmp
+      script:
+        enabled: true
+        name: ${APP}-bucket-backup
+        type: configMap
+        globalMounts:
+          - path: /bucket-backup/backup.sh
+            subPath: backup.sh
+            readOnly: true

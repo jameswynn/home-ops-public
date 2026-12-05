@@ -1,0 +1,18 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/grafana.integreatly.org/grafanadashboard_v1beta1.json
+# Upstream dashboard, written by eleboucher and shipped with continuwuity since
+# v26.11.0. Used instead of the copy in his homelab repo: that one is wired to
+# VictoriaMetrics/Tempo/VictoriaLogs inputs we don't run, while upstream's uses a
+# `${datasource}` Prometheus picker. Pinned to the release tag so panels match the
+# metric names of the running image; bump the tag with the image in
+# helmrelease.yaml (Renovate doesn't track this URL).
+apiVersion: grafana.integreatly.org/v1beta1
+kind: GrafanaDashboard
+metadata:
+  name: continuwuity
+spec:
+  allowCrossNamespaceImport: true
+  instanceSelector:
+    matchLabels:
+      grafana.internal/instance: grafana
+  url: https://forgejo.ellis.link/continuwuation/continuwuity/raw/tag/v26.11.0/docs/public/guides/grafana-dashboard.json
