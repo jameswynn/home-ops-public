@@ -1,0 +1,77 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/monitoring.coreos.com/prometheusrule_v1.json
+#
+# Baselines (2026-12-15, attic, new antenna): noise floor -108/-109 dBm, two
+# repeater neighbours at +8..+12 dB SNR. The old antenna sat at -88..-97 dBm,
+# which left the node deaf: neighbours heard it, it heard nobody.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: meshcore-exporter-rules
+  annotations:
+    # Annotations use {{ $value }} / {{ $labels }}; keep Flux postBuild envsubst off.
+    kustomize.toolkit.fluxcd.io/substitute: disabled
+spec:
+  groups:
+    - name: meshcore.rules
+      rules:
+        - alert: MeshcoreExporterDown
+          expr: up{job="meshcore-exporter"} == 0 or absent(up{job="meshcore-exporter"})
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: meshcore-exporter cannot be scraped; repeater metrics are blind.
+
+        - alert: MeshcoreRepeaterUnreachable
+          # The exporter answers even when the repeater does not; meshcore_up is
+          # the repeater's own reachability (Wi-Fi, power, TCP companion off).
+          expr: meshcore_up == 0
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: Mesh repeater 10.10.2.51 has not answered for 15 minutes.
+            description: >-
+              Check power and Wi-Fi first: its credentials live in NVS and are
+              re-entered over USB serial (set wifi.ssid / wifi.pwd / wifi.apply).
+
+        - alert: MeshcoreNoiseFloorHigh
+          # 10 dB above the -109 dBm baseline is about where reception collapsed
+          # with the old antenna.
+          expr: avg_over_time(meshcore_noise_floor_dbm[30m]) > -100
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Mesh repeater noise floor {{ $value | printf \"%.0f\" }} dBm (baseline -109)."
+            description: >-
+              Distant nodes will be heard one-way only. Usual causes: antenna or
+              its connector, or a noisy power supply/USB cable near the antenna.
+
+        - alert: MeshcoreNoNeighbors
+          # Repeaters advertise every few hours, so an empty table is only
+          # meaningful well after boot.
+          expr: meshcore_neighbors == 0 and on() meshcore_uptime_seconds > 6 * 3600
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: Mesh repeater has heard no other repeaters for 6h+ of uptime.
+
+        - alert: MeshcoreNotReceiving
+          expr: |
+            increase(meshcore_packets_received_total[6h]) == 0
+              and on() meshcore_uptime_seconds > 6 * 3600
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: Mesh repeater received no packets in 6 hours.
+
+        - alert: MeshcoreRebooted
+          expr: meshcore_uptime_seconds < 900
+          labels:
+            severity: info
+          annotations:
+            summary: "Mesh repeater rebooted {{ $value | humanizeDuration }} ago."

@@ -1,0 +1,105 @@
+---
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+# Holds a Renovate PR that jumps a major version, or two or more minor versions,
+# until someone has read the release notes and applied a risk/* label (the triage
+# in AGENTS.md). Every other PR passes at once.
+#
+# Why: #2954 took external-dns from 0.21 to 0.24 in one PR and was merged 33
+# minutes after it opened. 0.22 changed the default annotation prefix, the
+# manifests rendered identically, the review missed it, and every public hostname
+# resolved to a ClusterIP from 2026-12-02 to 12-06.
+#
+# The check blocks a merge only while `Risk label` is a required status check in
+# main's branch protection. Renovate's own automerge waits for required checks
+# too, so an automerge rule cannot carry such a jump past it.
+name: Risk Label
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited, labeled, unlabeled]
+
+concurrency:
+  group: ${{ forgejo.workflow }}-${{ forgejo.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  risk-label:
+    name: Risk label
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check
+        # The PR body is read from the event payload file, not passed in env:
+        # Renovate bodies with release notes reach 330 KB, over Linux's 128 KiB
+        # limit for one environment string, and the step then dies before its
+        # first line with "argument list too long" (#1777, #2460, #3123).
+        env:
+          PR_AUTHOR: ${{ forgejo.event.pull_request.user.login }}
+          PR_LABELS: ${{ join(forgejo.event.pull_request.labels.*.name, ' ') }}
+        run: |
+          set -eu
+          if [ "$PR_AUTHOR" != "renovate-bot" ]; then
+            echo "Not a Renovate PR: nothing to check."
+            exit 0
+          fi
+          case " $PR_LABELS " in
+            *" risk/low "* | *" risk/medium "* | *" risk/high "*)
+              echo "Risk label present: $PR_LABELS"
+              exit 0
+              ;;
+          esac
+
+          jq -e '.pull_request' "$GITHUB_EVENT_PATH" >/dev/null || {
+            echo "Cannot read the pull_request event payload at '$GITHUB_EVENT_PATH'."
+            exit 1
+          }
+
+          # Renovate's table rows read: | [pkg](url) | minor | `1.21.1` → `1.24.0` |
+          # Fails closed: a row that cannot be classified, or a body with no rows at
+          # all, needs a label. Only two shapes pass unlabelled: a digest pair, and a
+          # dotted version whose prefix and major are unchanged and whose minor moved
+          # by at most one. The prefix covers compatibility tags such as VectorChord's
+          # `16-0.3.0` → `16-1.1.1`, where the version starts after the `16-`.
+          hex='^[0-9a-f]{7,64}$'
+          ver='^([^.]*[^0-9.])?([0-9]+)\.([0-9]+).*$'
+          needs=""
+          rows=0
+          while IFS= read -r row; do
+            [ -n "$row" ] || continue
+            rows=$((rows + 1))
+            old="$(printf '%s' "$row" | sed -E 's/^`([^`]*)` → `([^`]*)`$/\1/')"
+            new="$(printf '%s' "$row" | sed -E 's/^`([^`]*)` → `([^`]*)`$/\2/')"
+            if printf '%s\n' "$old" | grep -qE "$hex" && printf '%s\n' "$new" | grep -qE "$hex"; then
+              continue
+            fi
+            if ! printf '%s\n' "$old" | grep -qE "$ver" || ! printf '%s\n' "$new" | grep -qE "$ver"; then
+              needs="$needs\n  $row (version not recognised)"
+              continue
+            fi
+            op="$(printf '%s' "$old" | sed -E "s/$ver/\1/")"
+            np="$(printf '%s' "$new" | sed -E "s/$ver/\1/")"
+            oM="$(printf '%s' "$old" | sed -E "s/$ver/\2/")"
+            nM="$(printf '%s' "$new" | sed -E "s/$ver/\2/")"
+            # Leading zeros dropped (calver `2026.08`): sh arithmetic reads 08 as octal.
+            om="$(printf '%s' "$old" | sed -E "s/$ver/\3/; s/^0+([0-9])/\1/")"
+            nm="$(printf '%s' "$new" | sed -E "s/$ver/\3/; s/^0+([0-9])/\1/")"
+            if [ "$op" != "$np" ] || [ "$oM" != "$nM" ]; then
+              needs="$needs\n  $row (major)"
+            elif [ $((nm - om)) -ge 2 ] || [ $((nm - om)) -lt 0 ]; then
+              needs="$needs\n  $row ($((nm - om)) minor versions)"
+            fi
+          done <<EOF
+          $(jq -r '.pull_request.body // ""' "$GITHUB_EVENT_PATH" | grep -oE '`[^`|]+` → `[^`|]+`' || true)
+          EOF
+          if [ "$rows" -eq 0 ]; then
+            needs="\n  no version table found in the PR body"
+          fi
+
+          if [ -z "$needs" ]; then
+            echo "No major or multi-minor jump: no risk label needed."
+            exit 0
+          fi
+          printf 'This update needs a risk/* label before it merges:%b\n' "$needs"
+          echo "Read the release notes of every version in the range (AGENTS.md,"
+          echo "Renovate PR risk triage), then: fjo pr edit <N> --add-label risk/<tier>"
+          exit 1

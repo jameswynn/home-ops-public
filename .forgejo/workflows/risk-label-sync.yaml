@@ -1,0 +1,153 @@
+---
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+# Copies kritika's risk rating of a Renovate PR to its risk/* label, which the
+# Risk label check (risk-label.yaml) and the bulk merge of the low tier read
+# (AGENTS.md, Renovate PR risk triage).
+#
+# kritika scores Renovate PRs (.kritika.yaml `confidence`) and leads its summary
+# comment with the rating, `**[Medium risk]**`, after reading the release notes.
+# Each edit of that comment re-syncs the label, so a re-review can raise or
+# lower it. Critical maps to risk/high.
+#
+# Fails closed: a push to the PR, or a review of it with no rating (unscored or
+# incomplete), removes the automatic label, so a rating never outlives the head
+# it was given for.
+#
+# A risk/* label that someone other than claudio added is a manual override:
+# while one is on the PR, the sync changes nothing.
+#
+# Labels are set as the claudio bot (RISK_LABEL_TOKEN: write:issue, home-ops
+# collaborator) rather than with the job's own token, so the label event starts
+# the Risk label check like a person's edit does.
+name: Risk Label Sync
+
+on:
+  issue_comment:
+    types: [created, edited]
+  pull_request:
+    types: [synchronize]
+
+concurrency:
+  group: ${{ forgejo.workflow }}-${{ forgejo.event.issue.number || forgejo.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    name: Sync risk label
+    if: >-
+      (forgejo.event_name == 'issue_comment' &&
+       forgejo.event.issue.pull_request &&
+       forgejo.event.comment.user.login == 'kritika' &&
+       forgejo.event.issue.user.login == 'renovate-bot') ||
+      (forgejo.event_name == 'pull_request' &&
+       forgejo.event.pull_request.user.login == 'renovate-bot')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Sync
+        env:
+          TOKEN: ${{ secrets.RISK_LABEL_TOKEN }}
+          API: ${{ forgejo.server_url }}/api/v1/repos/${{ forgejo.repository }}
+          PR: ${{ forgejo.event.issue.number || forgejo.event.pull_request.number }}
+          EVENT: ${{ forgejo.event_name }}
+          BOT: claudio
+        run: |
+          set -eu
+          if [ "$EVENT" = pull_request ]; then
+            want=""
+            echo "New head pushed: the automatic rating no longer applies."
+          else
+            # The comment is read from the event payload, not env: kritika's
+            # summary can be large (see risk-label.yaml).
+            body="$(jq -r '.comment.body // ""' "$GITHUB_EVENT_PATH")"
+            case "$body" in
+              *"<!-- kritika:pr-$PR -->"*) ;;
+              *) echo "Not kritika's summary comment: nothing to do."; exit 0 ;;
+            esac
+            # The rating sits above the findings and the summary; a finding's
+            # own text further down cannot be mistaken for it. `|| true`: no
+            # match is an answer here, not an error (the shell runs with
+            # pipefail).
+            head="$(printf '%s\n' "$body" | sed -n '1,/^## Findings$\|^### Summary$/p')"
+            rating="$(printf '%s\n' "$head" | grep -oE '\*\*\[(Low|Medium|High|Critical) risk\]\*\*' | head -1 | sed -E 's/\*\*\[([A-Za-z]+) risk\]\*\*/\1/' || true)"
+            case "$rating" in
+              Low) want=risk/low ;;
+              Medium) want=risk/medium ;;
+              High | Critical) want=risk/high ;;
+              *) want="" ;;
+            esac
+            if [ -n "$want" ]; then
+              echo "kritika rates #$PR $rating risk: $want"
+            else
+              echo "This review has no rating (unscored or incomplete)."
+            fi
+          fi
+
+          api() { curl -fsS -H "Authorization: token $TOKEN" -H 'Content-Type: application/json' "$@"; }
+          # Every page of a list endpoint, as one JSON array. Pages go through
+          # files: timeline pages carry comment bodies, too large for arguments.
+          all() {
+            : >"$RUNNER_TEMP/pages.jsonl"
+            page=1
+            while :; do
+              sep='?'; case "$1" in *\?*) sep='&' ;; esac
+              api "$1${sep}limit=50&page=$page" >"$RUNNER_TEMP/page.json"
+              [ "$(jq 'length' "$RUNNER_TEMP/page.json")" -gt 0 ] || break
+              cat "$RUNNER_TEMP/page.json" >>"$RUNNER_TEMP/pages.jsonl"
+              page=$((page + 1))
+            done
+            jq -s 'add // []' "$RUNNER_TEMP/pages.jsonl"
+          }
+
+          current="$(api "$API/issues/$PR/labels" | jq -r '[.[].name | select(startswith("risk/"))] | join(" ")')"
+          if [ -n "$current" ]; then
+            # Who last added each risk label on the PR now? Label events carry
+            # body "1" when the label was added and "" when it was removed.
+            all "$API/issues/$PR/timeline" >"$RUNNER_TEMP/timeline.json"
+            manual="$(jq -r --arg labels "$current" '
+              . as $ev
+              | [$labels | split(" ")[] as $l
+                 | {label: $l,
+                    by: ([$ev[] | select(.type == "label" and .body == "1" and .label.name == $l)] | last | .user.login // "")}]
+              | map(select(.by != env.BOT)) | map("\(.label) by \(if .by == "" then "unknown" else .by end)") | join(", ")' \
+              "$RUNNER_TEMP/timeline.json")"
+            if [ -n "$manual" ]; then
+              echo "Manual override ($manual): left alone."
+              exit 0
+            fi
+          fi
+          if [ "$current" = "$want" ]; then
+            echo "Labels already match: ${want:-none}."
+            exit 0
+          fi
+
+          # Resolve every ID before changing anything, so a missing label can
+          # never leave the PR stripped.
+          all "$API/labels" >"$RUNNER_TEMP/labels.json"
+          id_of() { jq -r --arg n "$1" '.[] | select(.name == $n) | .id' "$RUNNER_TEMP/labels.json"; }
+          want_id=""
+          if [ -n "$want" ]; then
+            want_id="$(id_of "$want")"
+            [ -n "$want_id" ] || { echo "Label $want does not exist in the repository."; exit 1; }
+          fi
+          drop=""
+          for old in $current; do
+            [ "$old" = "$want" ] && continue
+            id="$(id_of "$old")"
+            [ -n "$id" ] || { echo "Label $old has no ID in the repository."; exit 1; }
+            drop="$drop $old=$id"
+          done
+
+          for pair in $drop; do
+            api -X DELETE "$API/issues/$PR/labels/${pair#*=}" >/dev/null
+            echo "removed ${pair%%=*}"
+          done
+          case " $current " in
+            *" $want "*) ;;
+            *)
+              if [ -n "$want_id" ]; then
+                api -X POST "$API/issues/$PR/labels" -d "{\"labels\":[$want_id]}" >/dev/null
+                echo "added $want"
+              fi
+              ;;
+          esac

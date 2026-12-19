@@ -1,0 +1,32 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.home-operations.com/kopiur.home-operations.com/restore_v1alpha1.json
+# Stays `Pending` (AwaitingClaim, reason AwaitingPvcDataSourceRef) on every app
+# whose PVC already existed: kopiur only populates a claim it creates, and the
+# component's PVC is create-only, so nothing references this until the PVC is
+# deleted for a restore (`task kopiur:restore`). That is the normal state.
+apiVersion: kopiur.home-operations.com/v1alpha1
+kind: Restore
+metadata:
+  name: "${APP}"
+spec:
+  source:
+    fromPolicy:
+      name: "${APP}"
+  target:
+    populator: {}
+  policy:
+    onMissingSnapshot: Continue
+  options:
+    enableFileDeletion: true
+  mover:
+    cache:
+      capacity: "${KOPIUR_CACHE_CAPACITY:=5Gi}"
+      mode: "${KOPIUR_CACHE_MODE:=Persistent}"
+      storageClassName: "${KOPIUR_CACHE_STORAGECLASS:=local-path}"
+    podSecurityContext:
+      runAsUser: ${KOPIUR_PUID:=1000}
+      runAsGroup: ${KOPIUR_PGID:=1000}
+      fsGroup: ${KOPIUR_PGID:=1000}
+    securityContext:
+      runAsUser: ${KOPIUR_PUID:=1000}
+      runAsGroup: ${KOPIUR_PGID:=1000}

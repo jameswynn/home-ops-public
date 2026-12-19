@@ -1,0 +1,30 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/toolhive.stacklok.dev/mcpserverentry_v1beta1.json
+#
+# ai-digest's MCP server (forge.wynning.tech/james/ai-digest docs/mcp.md) for
+# Sagan's researcher profile. No pod: ai-digest serves MCP itself at /mcp.
+#
+# Authentication is an ai-digest API key (`aid_…`), sent as a bearer header.
+# The key's scopes decide which tools exist at all: this one is created with
+# `config:read` and `runs:read` only, so ai-digest registers only the 13 read
+# tools for it and every write or trigger tool is absent whatever Cedar says.
+# Cedar (authzconfig.yaml) then limits those tools to toolhive-researcher.
+#
+# `.svc` hostname: see memini.yaml for why not `.svc.cluster.local`. ai-digest
+# checks the Host header, so `ai-digest.ai.svc` is in its
+# AI_DIGEST_SERVICE_ALLOWED_HOSTS (apps/ai/ai-digest/app/helmrelease.yaml).
+apiVersion: toolhive.stacklok.dev/v1beta1
+kind: MCPServerEntry
+metadata:
+  name: ai-digest
+spec:
+  remoteUrl: http://ai-digest.ai.svc:8080/mcp
+  transport: streamable-http
+  groupRef:
+    name: all
+  headerForward:
+    addHeadersFromSecret:
+      - headerName: Authorization
+        valueSecretRef:
+          name: toolhive-secrets
+          key: AI_DIGEST_SAGAN_AUTHORIZATION

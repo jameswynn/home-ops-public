@@ -1,0 +1,56 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/garage.rajsingh.info/garagebucket_v1beta1.json
+# Forgejo blob storage (#2897): packages, attachments, actions logs/artifacts,
+# LFS and avatars. Git repos, the bleve indexer and app.ini stay on the PVC.
+# ~19 GiB at migration time (packages 12G), so the quota leaves headroom.
+apiVersion: garage.rajsingh.info/v1beta1
+kind: GarageBucket
+metadata:
+  name: &bucket forgejo
+spec:
+  clusterRef:
+    name: garage-nas
+    namespace: default
+  quotas:
+    maxSize: 60Gi
+  globalAlias: *bucket
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/garage.rajsingh.info/garagekey_v1beta1.json
+# No importKey: the operator mints the key into the Secret named below
+# (access-key-id, secret-access-key, endpoint, region). The follow-up storage
+# change (#2897) wires the two keys into the HelmRelease via valuesFrom; the
+# `endpoint` value carries an http:// scheme that Forgejo's MINIO_ENDPOINT
+# rejects, so that change sets the endpoint in values instead.
+apiVersion: garage.rajsingh.info/v1beta1
+kind: GarageKey
+metadata:
+  name: forgejo
+spec:
+  clusterRef:
+    name: garage-nas
+    namespace: default
+  # Not the default (CR name): the chart already owns Secret dev/forgejo
+  # (config_environment.sh), and the operator refuses to adopt a Secret it
+  # does not control.
+  secretTemplate:
+    name: forgejo-garage
+  bucketPermissions:
+    - bucketRef:
+        name: forgejo
+      read: true
+      write: true
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/garage.rajsingh.info/garagereferencegrant_v1beta1.json
+# Lets GarageKey default/garage-nas-owner manage its owner permission on this
+# bucket (same pattern as core/monitoring/loki/app/referencegrant.yaml).
+apiVersion: garage.rajsingh.info/v1beta1
+kind: GarageReferenceGrant
+metadata:
+  name: garage-nas-owner-forgejo
+spec:
+  from:
+    - kind: GarageKey
+      namespace: default
+  to:
+    - kind: GarageBucket
+      name: forgejo

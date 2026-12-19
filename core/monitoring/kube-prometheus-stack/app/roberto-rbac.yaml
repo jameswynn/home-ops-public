@@ -1,0 +1,33 @@
+---
+# Lets the Hermes "roberto" ServiceAccount (apps/ai/hermes/app/roberto-rbac.yaml)
+# read Prometheus through the API-server service proxy, for a script that
+# calls .../services/kube-prometheus-stack-prometheus:9090/proxy/api/v1/alerts.
+# Interactive use goes through the Grafana MCP instead.
+#
+# Scoped to this one Service and to GET: services/proxy on any other Service
+# would bypass gateway auth (forward-auth, Anubis), so it is never granted
+# broadly. The resource name is the proxy path segment, port included.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: roberto-prometheus-proxy
+rules:
+  - apiGroups: [""]
+    resources: [services/proxy]
+    resourceNames:
+      - kube-prometheus-stack-prometheus:9090
+      - kube-prometheus-stack-prometheus:http-web
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: roberto-prometheus-proxy
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: roberto-prometheus-proxy
+subjects:
+  - kind: ServiceAccount
+    name: roberto
+    namespace: ai
