@@ -1,0 +1,16 @@
+---
+# yaml-language-server: $schema=https://json.schemastore.org/component.json
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - ocirepository.yaml
+  - externalsecret.yaml
+  - helmrelease.yaml
+configMapGenerator:
+  # Flux substitutes ${APP} after the build, so the generated name is
+  # per-app. No hash suffix: the HelmRelease references it by name.
+  - name: ${APP}-bucket-backup
+    files:
+      - backup.sh
+    options:
+      disableNameSuffixHash: true

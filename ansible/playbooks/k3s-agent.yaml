@@ -1,0 +1,154 @@
+---
+# Join a prepared worker (playbooks/prepare.yaml) to the cluster as a k3s agent.
+# Mirrors how nidavellir and niflheim run today (k3s.io/node-args):
+#   agent -s https://k8s.core.wynning.tech:6443 --node-ip <ansible_host>
+#   + kubelet max-pods via config.yaml.d/kubelet.yaml (playbooks/kubelet.yaml)
+#   + /etc/rancher/k3s/registries.yaml (playbooks/registries.yaml)
+# All of it is written before k3s first starts, so the node never pulls past zot
+# or registers with the wrong pod capacity.
+#
+# Already-installed nodes are skipped (k3s-agent-uninstall.sh exists): upgrades
+# belong to system-upgrade-controller, whose agent Plan pins the version used here.
+#
+# Usage: task ansible:k3s-agent -- --limit <node>
+# Afterwards: task ansible:gvisor -- --limit <node> (amd64 nodes).
+
+- hosts: worker
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    k3s_max_pods: "{{ 110 if inventory_hostname in groups['arm64'] else 150 }}"
+  tasks:
+    - name: K3s agent | Refuse control-plane hosts
+      ansible.builtin.assert:
+        that: inventory_hostname not in groups['master']
+        fail_msg: "{{ inventory_hostname }} is a master; this playbook only installs agents"
+
+    - name: K3s agent | Create the k3s config directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - /etc/rancher/k3s
+        - /etc/rancher/k3s/config.yaml.d
+
+    # Same content playbooks/kubelet.yaml renders; that playbook needs a joined
+    # node (it reads capacity through kubectl), so the first render happens here.
+    - name: K3s agent | Render /etc/rancher/k3s/config.yaml.d/kubelet.yaml
+      ansible.builtin.copy:
+        dest: /etc/rancher/k3s/config.yaml.d/kubelet.yaml
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          kubelet-arg:
+            - max-pods={{ k3s_max_pods }}
+
+    # Cilium runs with cni.customConf: true (left from the 2025 flannel migration),
+    # so it never writes its own CNI config; every node carries this hand-placed
+    # file. Without it the kubelet stays NotReady ("cni plugin not initialized").
+    # Multus adds 00-multus.conf, delegating to it, once its DaemonSet pod starts.
+    - name: K3s agent | Render /etc/cni/net.d/05-cilium.conflist
+      ansible.builtin.copy:
+        dest: /etc/cni/net.d/05-cilium.conflist
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          {
+            "cniVersion": "0.3.1",
+            "name": "cilium",
+            "plugins": [
+              {
+                 "type": "cilium-cni",
+                 "enable-debug": false,
+                 "log-file": "/var/run/cilium/cilium-cni.log"
+              }
+            ]
+          }
+
+# Workers only: without --limit, the stock master+worker play would also
+# re-render (and possibly restart) the control plane.
+- name: K3s agent | Registry mirrors
+  ansible.builtin.import_playbook: registries.yaml
+  vars:
+    registries_hosts: worker
+
+- hosts: worker
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  vars:
+    k3s_url: https://k8s.core.wynning.tech:6443
+    # Single source of truth: the Renovate-managed system-upgrade-controller Plan.
+    k3s_version: >-
+      {{ (lookup('ansible.builtin.file', playbook_dir
+          + '/../../core/system-upgrade/system-upgrade-controller/plans/agent.yaml')
+          | from_yaml).spec.version }}
+    kubectl_env:
+      KUBECONFIG: "{{ playbook_dir }}/../../kubeconfig"
+  tasks:
+    - name: K3s agent | Check for an existing install
+      ansible.builtin.stat:
+        path: /usr/local/bin/k3s-agent-uninstall.sh
+      register: k3s_agent_installed
+
+    - name: K3s agent | Install
+      when: not k3s_agent_installed.stat.exists
+      block:
+        - name: K3s agent | Read the join token from the first master
+          ansible.builtin.slurp:
+            src: /var/lib/rancher/k3s/server/node-token
+          delegate_to: "{{ groups['master'][0] }}"
+          register: k3s_node_token
+          no_log: true
+
+        - name: K3s agent | Download the install script
+          ansible.builtin.get_url:
+            url: https://get.k3s.io
+            dest: /tmp/k3s-install.sh
+            mode: "0755"
+
+        - name: K3s agent | Run the install script ({{ k3s_version }})
+          ansible.builtin.command: /tmp/k3s-install.sh
+          environment:
+            INSTALL_K3S_VERSION: "{{ k3s_version }}"
+            # arm64 nodes register already tainted, so nothing lands on them
+            # in the window before a post-join `kubectl taint`.
+            INSTALL_K3S_EXEC: >-
+              agent --node-ip {{ ansible_host }}
+              {{ '--node-taint arm=true:NoSchedule' if inventory_hostname in groups['arm64'] else '' }}
+            K3S_URL: "{{ k3s_url }}"
+            K3S_TOKEN: "{{ k3s_node_token.content | b64decode | trim }}"
+          args:
+            creates: /usr/local/bin/k3s-agent-uninstall.sh
+          no_log: true
+
+        - name: K3s agent | Remove the install script
+          ansible.builtin.file:
+            path: /tmp/k3s-install.sh
+            state: absent
+
+    - name: K3s agent | Wait for the node to register
+      ansible.builtin.command: kubectl get node {{ inventory_hostname }}
+      delegate_to: localhost
+      become: false
+      environment: "{{ kubectl_env }}"
+      register: k3s_node_registered
+      changed_when: false
+      retries: 30
+      delay: 10
+      until: k3s_node_registered.rc == 0
+
+    - name: K3s agent | Wait for node Ready
+      ansible.builtin.command: >-
+        kubectl wait --for=condition=Ready node/{{ inventory_hostname }} --timeout=600s
+      delegate_to: localhost
+      become: false
+      environment: "{{ kubectl_env }}"
+      changed_when: false

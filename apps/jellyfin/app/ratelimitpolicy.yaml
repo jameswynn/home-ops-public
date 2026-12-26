@@ -1,0 +1,45 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/gateway.envoyproxy.io/backendtrafficpolicy_v1alpha1.json
+# Jellyfin's own lockout is per user and off by default, and Anubis lets native
+# client user agents straight through, so the login endpoints are a brute-force
+# surface. Per client IP (the real IP survives towonel via proxy protocol +
+# clientIPDetection). The expressions follow Jellyfin's routing, which ignores
+# case, accepts a trailing slash, and serves every endpoint under the legacy
+# /emby and /mediabrowser prefixes as well.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: jellyfin-auth-ratelimit
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: jellyfin-main
+  rateLimit:
+    type: Local
+    local:
+      rules:
+        # Password and Quick Connect logins. A household behind one address
+        # signing in on several devices stays well under this.
+        - clientSelectors:
+            - path:
+                type: RegularExpression
+                value: "(?i)^(/emby|/mediabrowser)?/users/authenticate(byname|withquickconnect)/?$"
+              sourceCIDR:
+                type: Distinct
+                value: 0.0.0.0/0
+          limit:
+            requests: 10
+            unit: Minute
+        # Starting a Quick Connect request. The client then polls
+        # /QuickConnect/Connect every few seconds, which is not limited.
+        - clientSelectors:
+            - path:
+                type: RegularExpression
+                value: "(?i)^(/emby|/mediabrowser)?/quickconnect/initiate/?$"
+              sourceCIDR:
+                type: Distinct
+                value: 0.0.0.0/0
+          limit:
+            requests: 10
+            unit: Minute

@@ -1,0 +1,75 @@
+---
+apiVersion: monitoring.coreos.com/v1alpha1
+kind: AlertmanagerConfig
+metadata:
+  name: alertmanager
+  namespace: monitoring
+spec:
+  route:
+    groupBy:
+      - "alertname"
+      - "job"
+    groupInterval: 10m
+    groupWait: 1m
+    receiver: ntfy
+    repeatInterval: 12h
+    routes:
+      - receiver: "null"
+        matchers:
+          - {name: alertname, value: InfoInhibitor, matchType: =}
+      # Synology NAS sits above the upstream aqu-sq>10 threshold by design
+      # (spinning RAID over NFS, median queue ~13 vs ~0 on cluster nodes).
+      # Suppress notification only -- the rule still evaluates in Prometheus.
+      - receiver: "null"
+        matchers:
+          - {name: alertname, value: NodeDiskIOSaturation, matchType: =}
+          - {name: node, value: nas, matchType: =}
+      # Load-per-core is not actionable on this NAS either; suppress only its
+      # NAS notification, leaving the rule visible for other nodes.
+      - receiver: "null"
+        matchers:
+          - {name: alertname, value: NodeSystemSaturation, matchType: =}
+          - {name: node, value: nas, matchType: =}
+      # Watchdog always fires (it proves the alert pipeline works). With no
+      # dead-man's switch wired up it only pinged ntfy every 12h, so drop it.
+      # To use it as a heartbeat, route it to a receiver that alerts on silence.
+      - receiver: "null"
+        matchers:
+          - {name: alertname, value: Watchdog, matchType: =}
+      # Info alerts are context, not pages (e.g. KubeNodeEviction duplicates
+      # PodEphemeralStorageEviction). MikrotikRebooted is the one info alert
+      # meant as a notification, so it is routed before the catch-all.
+      - receiver: ntfy
+        matchers:
+          - {name: alertname, value: MikrotikRebooted, matchType: =}
+      - receiver: "null"
+        matchers:
+          - {name: severity, value: info, matchType: =}
+      - receiver: ntfy
+        matchers:
+          - {name: severity, value: critical, matchType: =}
+  inhibitRules:
+    - equal:
+        - "alertname"
+        - "namespace"
+      sourceMatch:
+        - name: severity
+          value: critical
+          matchType: =
+      targetMatch:
+        - name: severity
+          value: warning
+          matchType: =
+  receivers:
+    - name: "null"
+    - name: "ntfy"
+      webhookConfigs:
+        - url: "http://ntfy-alertmanager:8080"
+          httpConfig:
+            basicAuth:
+              username:
+                name: alertmanager
+                key: BAUTH_USER
+              password:
+                name: alertmanager
+                key: BAUTH_PASS

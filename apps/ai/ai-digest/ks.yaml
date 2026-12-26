@@ -1,0 +1,42 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/kustomize.toolkit.fluxcd.io/kustomization_v1.json
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: &app ai-digest
+  namespace: &namespace ai
+spec:
+  targetNamespace: *namespace
+  commonMetadata:
+    labels:
+      app.kubernetes.io/name: *app
+  # kopiur: hourly snapshots of /data to the NAS. Its PVC is create-only, so it
+  # adopts the existing bound volume as-is (components/CLAUDE.md).
+  components:
+    - ../../../../components/kopiur
+  interval: 30m
+  retryInterval: 1m
+  timeout: 3m
+  path: ./apps/ai/ai-digest/app
+  postBuild:
+    substitute:
+      APP: *app
+      # /data: the shared database (config, history, encrypted secrets, articles),
+      # run logs, debug files and the nightly VACUUM INTO copies in /data/backups.
+      KOPIUR_CAPACITY: 1Gi
+      KOPIUR_CACHE_CAPACITY: 2Gi
+  prune: true
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+    namespace: flux-system
+  # Not `wait: true`: that also waits on the kopiur component's Restore, which
+  # stays Pending on an app whose PVC already exists (troubleshooting.md), so
+  # every reconcile would fail its health check. Check the release instead; the
+  # HelmRelease is only Ready once the service's probes pass.
+  wait: false
+  healthChecks:
+    - apiVersion: helm.toolkit.fluxcd.io/v2
+      kind: HelmRelease
+      name: *app
+      namespace: *namespace

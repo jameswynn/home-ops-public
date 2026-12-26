@@ -1,0 +1,170 @@
+---
+# yaml-language-server: $schema=https://raw.githubusercontent.com/bjw-s-labs/helm-charts/main/charts/other/app-template/schemas/helmrelease-helm-v2.schema.json
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: &app litellm
+spec:
+  interval: 30m
+  chartRef:
+    kind: OCIRepository
+    name: *app
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    cleanupOnFail: true
+    remediation:
+      strategy: rollback
+      retries: 3
+  values:
+    controllers:
+      litellm:
+        annotations:
+          reloader.stakater.com/auto: "true"
+          secret.reloader.stakater.com/reload: auto
+        initContainers:
+          init-db:
+            image:
+              repository: ghcr.io/home-operations/postgres-init
+              tag: 18.7.0@sha256:6d4cfa4b8d343eb6fa0de8dd9ec416a2007f346bb631fc8e246e1f39eee6c4aa
+            envFrom:
+              - secretRef:
+                  name: litellm-init-db
+        containers:
+          app:
+            image:
+              # The unified image (litellm-non_root/-database stopped at 1.110.4,
+              # BerriAI/litellm#43332). Its default user is 65532, but we keep
+              # uid 1000 below: the PVC's chatgpt/auth.json is owned by 1000 and
+              # refreshed in place. Prisma lives in /opt/prisma now, so
+              # /app/.cache starts empty and only needs to be writable.
+              repository: ghcr.io/berriai/litellm
+              tag: 1.115.0@sha256:985c86adab944dc7d8dc88ff8a1b8d325c221b196c965ab1747f29eb5a33fc07
+            env:
+              TZ: ${CLUSTER_TZ}
+              LITELLM_LOG: "INFO"
+              LITELLM_MODE: "production"
+              LITELLM_DONT_SHOW_FEEDBACK_BOX: "True"
+              PROMETHEUS_URL: "http://kube-prometheus-stack-prometheus.monitoring.svc.cluster.local:9090"
+              REDIS_HOST: litellm-dragonfly
+              REDIS_PORT: 6379
+              # SearXNG runs in the searxng namespace; reached via the internal gateway.
+              SEARXNG_API_BASE: "https://search.${SECRET_INTERNAL_DOMAIN}"
+              # Admin UI SSO via authentik (generic OIDC). Redirect URI registered
+              # on the authentik `litellm` provider: <PROXY_BASE_URL>/sso/callback.
+              # Env-credential login is disabled in config.yaml general_settings.
+              PROXY_BASE_URL: "https://litellm.${SECRET_INTERNAL_DOMAIN}"
+              GENERIC_AUTHORIZATION_ENDPOINT: "https://auth.${SECRET_ROOT_DOMAIN}/application/o/authorize/"
+              GENERIC_TOKEN_ENDPOINT: "https://auth.${SECRET_ROOT_DOMAIN}/application/o/token/"
+              GENERIC_USERINFO_ENDPOINT: "https://auth.${SECRET_ROOT_DOMAIN}/application/o/userinfo/"
+              # `litellm` is an authentik scope mapping returning litellm_role
+              # (proxy_admin for authentik Admins, else internal_user_viewer).
+              GENERIC_SCOPE: "openid email profile litellm"
+              # Default is preferred_username, which users can edit; sub is stable.
+              GENERIC_USER_ID_ATTRIBUTE: "sub"
+              GENERIC_USER_EMAIL_ATTRIBUTE: "email"
+              # Default is display_name, which authentik does not send.
+              GENERIC_USER_DISPLAY_NAME_ATTRIBUTE: "name"
+              GENERIC_USER_ROLE_ATTRIBUTE: "litellm_role"
+            envFrom:
+              - secretRef:
+                  name: litellm-secret
+              - secretRef:
+                  name: litellm-oidc
+            args:
+              - --port
+              - "4000"
+              - --config
+              - /app/config.yaml
+            probes:
+              liveness:
+                enabled: true
+                custom: true
+                spec:
+                  httpGet:
+                    path: /health/liveliness
+                    port: &port 4000
+                  initialDelaySeconds: 30
+                  periodSeconds: 60
+                  timeoutSeconds: 10
+                  failureThreshold: 3
+              readiness:
+                enabled: true
+                custom: true
+                spec:
+                  httpGet:
+                    path: /health/readiness
+                    port: *port
+                  initialDelaySeconds: 5
+                  periodSeconds: 5
+                  timeoutSeconds: 5
+                  failureThreshold: 3
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: false
+              capabilities: {drop: ["ALL"]}
+            resources:
+              requests:
+                cpu: 10m
+              limits:
+                memory: 2Gi
+                ephemeral-storage: 1Gi
+
+    defaultPodOptions:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: {type: RuntimeDefault}
+
+    service:
+      app:
+        controller: *app
+        ports:
+          http:
+            primary: true
+            port: *port
+
+    route:
+      app:
+        annotations:
+          gethomepage.dev/enabled: "true"
+          gethomepage.dev/name: "LiteLLM"
+          gethomepage.dev/description: "AI Management"
+          gethomepage.dev/group: "AI"
+          gethomepage.dev/icon: "https://cdn.jsdelivr.net/gh/selfhst/icons@main/svg/litellm.svg"
+          gethomepage.dev/weight: "90"
+        hostnames:
+          - "${APP}.${SECRET_INTERNAL_DOMAIN}"
+        parentRefs:
+          - name: envoy-internal
+            namespace: networking
+
+    persistence:
+      data:
+        enabled: true
+        existingClaim: *app
+        globalMounts:
+          - path: /app/.config
+      config:
+        type: configMap
+        name: litellm-configmap
+        globalMounts:
+          - path: /app/config.yaml
+            subPath: config.yaml
+            readOnly: true
+          - path: /app/model_config.yaml
+            subPath: model_config.yaml
+            readOnly: true
+
+      cache:
+        type: emptyDir
+        sizeLimit: 1Gi
+        globalMounts:
+          - path: /tmp
+            subPath: tmp
+          - path: /app/.cache
+            subPath: app-cache

@@ -1,0 +1,128 @@
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  packageRules: [
+    {
+      description: "Auto-merge trusted container digests",
+      matchDatasources: ["docker"],
+      automerge: true,
+      automergeType: "pr",
+      matchUpdateTypes: ["digest"],
+      matchPackageNames: ["/home-operations/"],
+      ignoreTests: false,
+    },
+    {
+      "description": "Auto merge trusted containers",
+      "matchDatasources": ["docker"],
+      "automerge": true,
+      // PR, not branch: Image Prefetch only runs on pull_request, and its check
+      // passes once zot holds the image. A branch merge skipped it and rolled out
+      // cold pulls (45.39.1 stuck in ImagePullBackOff on 2026-12-16).
+      "automergeType": "pr",
+      "ignoreTests": false,
+      "matchUpdateTypes": ["minor", "patch"],
+      "matchPackageNames": [
+        "ghcr.io/renovatebot/renovate",
+      ]
+    },
+    {
+      description: "Auto-merge OCI Charts",
+      matchDatasources: ["docker"],
+      automerge: true,
+      automergeType: "pr",
+      matchUpdateTypes: ["minor", "patch"],
+      matchPackageNames: [
+        "/kube-prometheus-stack/",
+        "ghcr.io/mogenius/helm-charts/renovate-operator",
+      ],
+      ignoreTests: false,
+    },
+    {
+      description: "Auto-merge low-risk stateless applications (wave 1)",
+      matchDatasources: ["docker"],
+      matchPackageNames: [
+        "ghcr.io/twin/gatus",
+        "ghcr.io/home-operations/gatus-sidecar",
+        "ghcr.io/mendhak/http-https-echo",
+        "ghcr.io/coder/code-server",
+        "docker.io/curlimages/curl",
+        "ghcr.io/fmd-foss/fmd-server",
+        "ghcr.io/alam00000/bentopdf-simple",
+        "ghcr.io/pansalut/koffan",
+        "ghcr.io/shlinkio/shlink",
+        "ghcr.io/mhajder/ghostfolio-mcp",
+        "docker.io/agigante80/actual-mcp-server",
+      ],
+      groupName: "low-risk-stateless-applications",
+      matchUpdateTypes: ["minor", "patch"],
+      minimumReleaseAge: "3 days",
+      automerge: true,
+      automergeType: "pr",
+      ignoreTests: false,
+    },
+    {
+      description: "Auto-merge application integrations (wave 2)",
+      matchDatasources: ["docker"],
+      matchPackageNames: [
+        "ghcr.io/homeassistant-ai/ha-mcp",
+        "git.b4mad.industries/agentic-forges/forgejo-mcp",
+        "grafana/mcp-grafana",
+        "ghcr.io/pi0n00r/nextcloud-mcp-server",
+        "ghcr.io/perfectra1n/kubesearch-mcp",
+        "ghcr.io/grimmory-tools/grimmory",
+        "registry.erwanleboucher.dev/eleboucher/charts/memini",
+        "mirror.gcr.io/ollama/ollama",
+        "ghcr.io/atuinsh/atuin",
+      ],
+      groupName: "application-integrations",
+      matchUpdateTypes: ["minor", "patch", "digest"],
+      minimumReleaseAge: "3 days",
+      automerge: true,
+      automergeType: "pr",
+      ignoreTests: false,
+    },
+    {
+      description: "Auto-merge higher-risk observability updates (wave 3)",
+      matchDatasources: ["docker"],
+      matchPackageNames: [
+        "ghcr.io/grafana-community/helm-charts/loki",
+        "quay.io/prometheus/prometheus",
+      ],
+      groupName: "observability-updates",
+      matchUpdateTypes: ["minor", "patch"],
+      minimumReleaseAge: "7 days",
+      automerge: true,
+      automergeType: "pr",
+      ignoreTests: false,
+    },
+    {
+      description: "Auto-merge GitHub Actions",
+      matchManagers: ["github-actions"],
+      automerge: true,
+      automergeType: "branch",
+      matchUpdateTypes: ["minor", "patch", "digest"],
+      minimumReleaseAge: "3 days",
+      ignoreTests: true,
+    },
+    {
+      description: "Auto-merge trusted GitHub Actions",
+      matchManagers: ["github-actions"],
+      matchPackageNames: [
+        "/^actions\//",
+        "/^renovatebot\//",
+      ],
+      automerge: true,
+      automergeType: "branch",
+      matchUpdateTypes: ["minor", "patch", "digest"],
+      // Same wait as the rule above. These skip PR review and run in every
+      // workflow that holds secrets, so the wait is what catches a compromised
+      // release before it lands.
+      minimumReleaseAge: "3 days",
+      ignoreTests: true,
+    },
+    // No branch automerge for github-releases deps. A rule here used to push
+    // external-dns, Gateway API and prometheus-operator CRD bumps straight to
+    // main with ignoreTests; it matched nothing once those moved to charts.
+    // Such deps change cluster-wide APIs: they go through a PR, where Kritika
+    // and the risk gate see them.
+  ],
+}

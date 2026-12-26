@@ -1,0 +1,103 @@
+---
+# yaml-language-server: $schema=https://raw.githubusercontent.com/bjw-s/helm-charts/main/charts/other/app-template/schemas/helmrelease-helm-v2.schema.json
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: meshcore-exporter
+spec:
+  interval: 30m
+  chartRef:
+    kind: OCIRepository
+    name: meshcore-exporter
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    cleanupOnFail: true
+    remediation:
+      strategy: rollback
+      retries: 3
+  values:
+    defaultPodOptions:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+
+    controllers:
+      meshcore-exporter:
+        annotations:
+          reloader.stakater.com/auto: "true"
+        # Stateless and restart-tolerant: evictable by the descheduler (core/kube-system/descheduler).
+        pod:
+          labels:
+            descheduler.wynning.tech/rebalance: "true"
+          priorityClassName: batch-low
+
+        containers:
+          meshcore-exporter:
+            # Stdlib-only script (exporter.py, from the ConfigMap); no upstream
+            # exporter speaks the meshcomod repeater's TCP companion protocol.
+            image:
+              repository: docker.io/library/python
+              tag: 3.15.3-alpine3.25@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15ec7391124c1d211b
+            command: ["python", "-u", "/app/exporter.py"]
+            env:
+              # W00, the attic meshcomod repeater (Xiao S3 WIO) on the IoT VLAN.
+              MESHCORE_HOST: 10.10.2.51
+              MESHCORE_PORT: "5000"
+              LISTEN_PORT: "9877"
+              PYTHONDONTWRITEBYTECODE: "1"
+            probes:
+              liveness: &probes
+                enabled: true
+                custom: true
+                spec:
+                  httpGet:
+                    path: /healthz
+                    port: &port 9877
+                  periodSeconds: 30
+                  timeoutSeconds: 5
+                  failureThreshold: 3
+              readiness: *probes
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop: ["ALL"]
+            resources:
+              requests:
+                cpu: 25m
+                memory: 128Mi
+              # Burstable 2x request per the repo memory rule (CLAUDE.md, 2026-11);
+              # 128Mi/256Mi is the no-history starting point.
+              limits:
+                memory: 256Mi
+
+    service:
+      app:
+        controller: meshcore-exporter
+        ports:
+          http:
+            port: *port
+
+    serviceMonitor:
+      app:
+        serviceName: meshcore-exporter
+        endpoints:
+          - port: http
+            scheme: http
+            path: /metrics
+            interval: 60s
+            scrapeTimeout: 30s
+
+    persistence:
+      script:
+        type: configMap
+        name: meshcore-exporter
+        globalMounts:
+          - path: /app
+            readOnly: true

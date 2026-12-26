@@ -1,0 +1,21 @@
+---
+# yaml-language-server: $schema=https://json.schemastore.org/kustomization
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - externalsecret.yaml
+  - clusterrepository.yaml
+  - kopia-ui-auth.sops.yaml
+  - httproute.yaml
+  - b2-sync.yaml
+# b2-sync.sh uses shell ${VAR}s; ship it with Flux substitution disabled so
+# they survive postBuild (same arrangement as the longhorn replica-reaper).
+configMapGenerator:
+  - name: kopia-b2-sync
+    files:
+      - b2-sync.sh
+      - wait-maintenance.sh
+    options:
+      disableNameSuffixHash: true
+      annotations:
+        kustomize.toolkit.fluxcd.io/substitute: disabled

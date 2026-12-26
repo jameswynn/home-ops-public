@@ -1,0 +1,47 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/kustomize.toolkit.fluxcd.io/kustomization_v1.json
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: &app longhorn
+  namespace: &namespace longhorn-system
+spec:
+  targetNamespace: *namespace
+  interval: 30m
+  retryInterval: 1m
+  timeout: 3m
+  path: ./core/longhorn-system/longhorn/app
+  # Nightly mirror of the MinIO `longhorn` backup target to B2. 6 AM: after
+  # the 30 0 longhorn backup RecurringJob, >=1h clear of filesystem-trim (0 8).
+  components:
+    - ../../../../components/bucket-backup
+  postBuild:
+    substitute:
+      APP: longhorn
+      BUCKET_BACKUP_SCHEDULE: "0 6 * * *"
+      BUCKET_BACKUP_CPU: 250m
+      BUCKET_BACKUP_MEMORY: 1024Mi
+      BUCKET_BACKUP_MEMORY_LIMIT: 2048Mi
+      BUCKET_BACKUP_SOURCE_ENDPOINT: "https://${SECRET_MINIO_URL}:9443"
+      BUCKET_BACKUP_SOURCE_PROVIDER: Minio
+      BUCKET_BACKUP_SOURCE_REGION: us-east-1
+      BUCKET_BACKUP_SOURCE_BUCKET: longhorn
+      BUCKET_BACKUP_DESTINATION_BUCKET: wynn-longhorn
+      BUCKET_BACKUP_BWS_ITEM: longhorn
+      # Longhorn's own backup-target Secret (app/externalsecret.yaml).
+      BUCKET_BACKUP_SOURCE_SECRET: minio-secret
+      BUCKET_BACKUP_SOURCE_ACCESS_KEY_FIELD: AWS_ACCESS_KEY_ID
+      BUCKET_BACKUP_SOURCE_SECRET_KEY_FIELD: AWS_SECRET_ACCESS_KEY
+      BUCKET_BACKUP_B2_ACCESS_KEY_FIELD: LONGHORN_BACKBLAZE_ACCESS_KEY
+      BUCKET_BACKUP_B2_SECRET_KEY_FIELD: LONGHORN_BACKBLAZE_SECRET_KEY
+  prune: true
+  wait: false
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+    namespace: flux-system
+  # healthChecks:
+  #   - apiVersion: helm.toolkit.fluxcd.io/v2
+  #     kind: HelmRelease
+  #     name: *app
+  #     namespace: *namespace

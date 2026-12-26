@@ -1,0 +1,433 @@
+---
+- hosts:
+    - master
+    - worker
+  become: true
+  gather_facts: true
+  any_errors_fatal: true
+  pre_tasks:
+    - name: Pausing for 2 seconds...
+      ansible.builtin.pause:
+        seconds: 2
+  tasks:
+    - name: Get DEB architecture
+      shell: dpkg --print-architecture
+      register: deb_architecture
+    - name: Locale
+      block:
+        - name: Locale | Set timezone
+          community.general.timezone:
+            name: "{{ timezone | default('America/New York') }}"
+    - name: Networking
+      block:
+        - name: Networking | Set hostname to inventory hostname
+          ansible.builtin.hostname:
+            name: "{{ inventory_hostname }}"
+        # - name: Networking | Update /etc/hosts to include inventory hostname
+        #   ansible.builtin.blockinfile:
+        #     path: /etc/hosts
+        #     block: |
+        #       127.0.1.1   {{ inventory_hostname }}
+        # - name: Networking | Update /etc/hosts to include all inventory hosts
+        #   import_role:
+        #     name: arillso.hosts
+        #   vars:
+        #     hosts_hostname_loopback: true
+
+        - name: Networking | Add IP address of all cluster hosts to all cluster hosts
+          ansible.builtin.lineinfile:
+            dest: /etc/hosts
+            regexp: '.*{{ item }}$'
+            line: "{{ hostvars[item].ansible_host }} {{item}}"
+            state: present
+          when: hostvars[item].ansible_host is defined
+          # groups.kubernetes, not groups.all: the `vps` group's public IP has no
+          # business in a node's /etc/hosts.
+          with_items: "{{ groups.kubernetes }}"
+
+    - name: Storage
+      block:
+        - name: Storage | Disable and mask multipathd (breaks longhorn)
+          ansible.builtin.systemd:
+            name: "{{ item }}"
+            state: stopped
+            enabled: false
+            masked: true
+          loop:
+            - multipathd.service
+            - multipathd.socket
+
+        - name: Storage | Persist dm_crypt module (longhorn encrypted volumes)
+          ansible.builtin.copy:
+            dest: /etc/modules-load.d/dm_crypt.conf
+            content: |
+              dm_crypt
+            mode: "0644"
+
+        - name: Storage | Load dm_crypt module
+          community.general.modprobe:
+            name: dm_crypt
+            state: present
+
+        # Kernel 7.0's NFSv4.1 client asks for directory delegations, and Longhorn's
+        # nfs-ganesha share-manager mishandles them: readdir on a freshly mounted RWX
+        # volume returns EREMOTEIO ("Remote I/O error") for ~30s, failing container
+        # start and kopiur movers on jotunheim (2026-12-21). Older kernels lack the
+        # parameter, so only set it where the module knows it.
+        - name: Storage | Read the nfsv4 module parameters
+          ansible.builtin.command: modinfo -p nfsv4
+          register: nfsv4_params
+          changed_when: false
+          check_mode: false
+
+        - name: Storage | Disable NFSv4 directory delegations (Longhorn RWX)
+          when: nfsv4_params.stdout_lines | select('match', '^directory_delegations:') | list | length > 0
+          block:
+            - name: Storage | Persist nfsv4 directory_delegations=N
+              ansible.builtin.copy:
+                dest: /etc/modprobe.d/nfsv4-no-dir-delegations.conf
+                content: |
+                  options nfsv4 directory_delegations=N
+                mode: "0644"
+
+            - name: Storage | Apply directory_delegations=N to the loaded module
+              ansible.builtin.shell: |
+                p=/sys/module/nfsv4/parameters/directory_delegations
+                [ -e "$p" ] || exit 0
+                [ "$(cat "$p")" = N ] && exit 0
+                echo N > "$p" && echo changed
+              register: nfsv4_dirdeleg_runtime
+              changed_when: "'changed' in nfsv4_dirdeleg_runtime.stdout"
+
+    # Ubuntu kernels 7.0.0-42+ turn runc's change_onexec into a stack, so every
+    # container process is labelled cri-containerd.apparmor.d//&unconfined. The
+    # default profile only allows signal/ptrace to the unstacked name, so processes
+    # cannot signal their own threads/children (Go, .NET, PostgreSQL 18 break).
+    # Fixed in containerd 2.3.8/2.4.3 (containerd#14487) = k3s v1.36.8+/v1.37.4+;
+    # k3s 1.35 bundles containerd 2.2.x without it. This is containerd 2.2's own
+    # template plus the two upstream rules (k3s#15079). containerd never reloads a
+    # profile that is already loaded, so this file wins until it is removed — which
+    # this play does by itself once k3s bundles a fixed containerd.
+    - name: AppArmor | Read the installed k3s version
+      ansible.builtin.command: /usr/local/bin/k3s --version
+      register: k3s_version_out
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: AppArmor | Decide whether the containerd profile workaround is needed
+      ansible.builtin.set_fact:
+        # k3s not installed yet: assume the version k3s-agent.yaml installs lacks the fix.
+        k3s_containerd_fixed: >-
+          {{ k3s_version_out.rc == 0 and (
+               (k3s_version_out.stdout | regex_search('v(\d+\.\d+\.\d+)', '\1') | first)
+               is version('1.37.4', '>=')
+               or ((k3s_version_out.stdout | regex_search('v(\d+\.\d+)\.', '\1') | first) == '1.36'
+                   and (k3s_version_out.stdout | regex_search('v(\d+\.\d+\.\d+)', '\1') | first)
+                   is version('1.36.8', '>='))) }}
+
+    - name: AppArmor | Containerd profile with stacked-peer rules
+      when:
+        - ansible_facts['kernel'] is version('7.0', '>=')
+        - not (k3s_containerd_fixed | bool)
+      block:
+        - name: AppArmor | Render /etc/apparmor.d/cri-containerd.apparmor.d
+          ansible.builtin.copy:
+            dest: /etc/apparmor.d/cri-containerd.apparmor.d
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              # Managed by ansible (playbooks/prepare.yaml): containerd 2.2 default
+              # profile + containerd#14487 stacked-peer rules. Remove once every
+              # node runs k3s with containerd >= 2.3.8 / 2.4.3.
+              abi <abi/3.0>,
+
+              #include <tunables/global>
+
+              profile cri-containerd.apparmor.d flags=(attach_disconnected,mediate_deleted) {
+                #include <abstractions/base>
+
+                network,
+                capability,
+                file,
+                umount,
+                # Host (privileged) processes may send signals to container processes.
+                signal (receive) peer=unconfined,
+                # runc may send signals to container processes.
+                signal (receive) peer=runc,
+                # crun may send signals to container processes.
+                signal (receive) peer=crun,
+                # Container processes may send signals amongst themselves.
+                signal (send,receive) peer=cri-containerd.apparmor.d,
+                # Stacked label under apparmor_restrict_unprivileged_unconfined=1.
+                signal (send,receive) peer=cri-containerd.apparmor.d//&unconfined,
+
+                deny @{PROC}/* w,   # deny write for all files directly in /proc (not in a subdir)
+                # deny write to files not in /proc/<number>/** or /proc/sys/**
+                deny @{PROC}/{[^1-9],[^1-9][^0-9],[^1-9s][^0-9y][^0-9s],[^1-9][^0-9][^0-9][^0-9]*}/** w,
+                deny @{PROC}/sys/[^k]** w,  # deny /proc/sys except /proc/sys/k* (effectively /proc/sys/kernel)
+                deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,  # deny everything except shm* in /proc/sys/kernel/
+                deny @{PROC}/sysrq-trigger rwklx,
+                deny @{PROC}/mem rwklx,
+                deny @{PROC}/kmem rwklx,
+                deny @{PROC}/kcore rwklx,
+
+                deny mount,
+
+                deny /sys/[^f]*/** wklx,
+                deny /sys/f[^s]*/** wklx,
+                deny /sys/fs/[^c]*/** wklx,
+                deny /sys/fs/c[^g]*/** wklx,
+                deny /sys/fs/cg[^r]*/** wklx,
+                deny /sys/firmware/** rwklx,
+                deny /sys/devices/virtual/powercap/** rwklx,
+                deny /sys/kernel/security/** rwklx,
+
+                # allow processes within the container to trace each other,
+                # provided all other LSM and yama setting allow it.
+                ptrace (trace,tracedby,read,readby) peer=cri-containerd.apparmor.d,
+                ptrace (trace,tracedby,read,readby) peer=cri-containerd.apparmor.d//&unconfined,
+              }
+            # Parse only (-Q), no kernel load: a broken profile never lands.
+            validate: apparmor_parser -Q -T %s
+          register: containerd_apparmor_profile
+
+        # Unconditional (cheap, idempotent): a load that failed after the file was
+        # written is retried on the next run instead of skipped as "unchanged".
+        - name: AppArmor | Load the profile (replaces it for running containers)
+          ansible.builtin.command: apparmor_parser -r /etc/apparmor.d/cri-containerd.apparmor.d
+          changed_when: containerd_apparmor_profile is changed
+
+    # k3s now bundles containerd >= 2.3.8: drop the override so its own (fixed)
+    # default profile takes over from the next boot.
+    - name: AppArmor | Remove the containerd profile override
+      ansible.builtin.file:
+        path: /etc/apparmor.d/cri-containerd.apparmor.d
+        state: absent
+      when: k3s_containerd_fixed | bool
+
+    - name: "Setup Management User ({{ ansible_user }})"
+      block:
+        - name: Setup passwordless sudo
+          lineinfile:
+            path: /etc/sudoers
+            state: present
+            regexp: '^%sudo'
+            line: '%sudo ALL=(ALL) NOPASSWD: ALL'
+            validate: '/usr/sbin/visudo -cf %s'
+
+        - name: User Configuration | Add additional SSH public keys
+          ansible.posix.authorized_key:
+            user: "{{ ansible_user }}"
+            key: "{{ item }}"
+          loop: "{{ public_ssh_keys | default([]) }}"
+
+    - name: Packages
+      block:
+        - name: Packages | Install required packages
+          ansible.builtin.apt:
+            name: "{{ packages | default([]) }}"
+            update_cache: true
+        - name: Packages | Remove snap
+          ansible.builtin.apt:
+            pkg: snapd
+            state: absent
+            purge: true
+        - name: Packages | Remove leaf packages
+          ansible.builtin.apt:
+            autoremove: true
+    - name: Reset Temp Directory Permissions
+      file:
+        state: absent
+        path: /tmp/.ansible
+    - name: Enable automatic downloads of updates
+      import_role:
+        name: hifis.unattended_upgrades
+      vars:
+        # unattended_mail: "{{ email }}"
+        unattended_syslog_enable: true
+    - name: System Configuration (1)
+      block:
+        # - name: System Configuration (1) | Configure smartd
+        #   ansible.builtin.copy:
+        #     dest: /etc/smartd.conf
+        #     mode: 0644
+        #     content: DEVICESCAN -a -o on -S on -n standby,q -s (S/../.././02|L/../../6/03) -W 4,35,40
+        #   notify: Restart smartd
+        - name: System Configuration (1) | Gather service facts
+          ansible.builtin.service_facts:
+        # Ubuntu 26.04 Server no longer installs ufw; masking a missing unit fails.
+        - name: System Configuration (1) | Disable ufw | Ubuntu
+          ansible.builtin.systemd:
+            service: ufw.service
+            enabled: false
+            masked: true
+            state: stopped
+          when: "'ufw.service' in ansible_facts.services"
+        - name: System Configuration (1) | Enable fstrim
+          ansible.builtin.systemd:
+            service: fstrim.timer
+            enabled: true
+    - name: System Configuration (2)
+      block:
+        - name: System Configuration (2) | Enable kernel modules now
+          community.general.modprobe:
+            name: "{{ item }}"
+            state: present
+          loop:
+            - br_netfilter
+            - ip_vs
+            - ip_vs_rr
+            - overlay
+            - rbd
+        - name: System Configuration (2) | Enable kernel modules on boot
+          ansible.builtin.copy:
+            mode: 644
+            content: "{{ item }}"
+            dest: "/etc/modules-load.d/{{ item }}.conf"
+          loop:
+            - br_netfilter
+            - ip_vs
+            - ip_vs_rr
+            - overlay
+            - rbd
+        - name: System Configuration (2) | Set sysctls
+          ansible.posix.sysctl:
+            name: "{{ item.key }}"
+            value: "{{ item.value }}"
+            sysctl_file: /etc/sysctl.d/99-kubernetes.conf
+            reload: true
+          with_dict: "{{ sysctl_config }}"
+          vars:
+            sysctl_config:
+              net.ipv4.ip_forward: 1
+              net.ipv4.conf.all.forwarding: 1
+              net.ipv4.conf.all.rp_filter: 0
+              net.ipv4.conf.default.rp_filter: 0
+              net.ipv6.conf.all.forwarding: 1
+              net.bridge.bridge-nf-call-iptables: 1
+              net.bridge.bridge-nf-call-ip6tables: 1
+              fs.inotify.max_user_watches: 524288
+              fs.inotify.max_user_instances: 512
+        - name: System Configuration (2) | Disable swap at runtime | Ubuntu
+          ansible.builtin.command: swapoff -a
+          when:
+            - ansible_facts['distribution'] == 'Ubuntu'
+            - ansible_swaptotal_mb > 0
+        - name: System Configuration (2) | Disable swap at boot | Ubuntu
+          ansible.posix.mount:
+            name: "{{ item }}"
+            fstype: swap
+            state: absent
+          loop:
+            - "none"
+            - "swap"
+          when: ansible_facts['distribution'] == 'Ubuntu'
+        - name: System Configuration (2) | Install linux-modules-extra-rapsi package
+          ansible.builtin.apt:
+            name: "linux-modules-extra-raspi"
+            update_cache: true
+          when: inventory_hostname in groups['arm64']
+
+        - name: System Configuration (2) | Update cmdline.txt for raspi
+          replace:
+            path: "/boot/firmware/cmdline.txt"
+            regexp: '^([\w](?!.*\b{{ item }}\b).*)$'
+            replace: '\1 {{ item }}'
+          with_items:
+            - "cgroup_enable=cpuset"
+            - "cgroup_memory=1"
+            - "cgroup_enable=memory"
+          when: inventory_hostname in groups['arm64']
+
+        # - name: System Configuration (2) | Create Netplan for eno1
+        #   copy:
+        #     dest: /etc/netplan/00-eno1.yaml
+        #     content: |
+        #       network:
+        #         version: 2
+        #         ethernets:
+        #           eno1:
+        #             dhcp4: true
+        #             dhcp4-overrides:
+        #               route-metric: 50
+        #     owner: root
+        #     group: root
+        #     mode: 600
+        #   when: inventory_hostname not in groups['arm64']
+
+        # IoT VLAN sub-interface: multus-iot (core/networking/multus/networks/iot.yaml)
+        # attaches its macvlan to `vlan300`. It is an L2-only parent: up, with no
+        # address and no routes. A node address on the IoT VLAN makes replies to
+        # IoT clients leave on-link instead of through the router, so the router's
+        # conntrack sees half of each flow and drops the rest as invalid for 5 s
+        # (issue 2065). The switch port must carry VLAN 300 tagged, and Cilium must
+        # have `bpf.vlanBypass: [300]` BEFORE the address goes away: it drops the
+        # tag on eno1 once vlan300 is no longer one of its devices.
+        - name: System Configuration (2) | Create Netplan for vlans
+          ansible.builtin.copy:
+            dest: /etc/netplan/01-vlans.yaml
+            content: |
+              network:
+                version: 2
+                vlans:
+                  vlan300:
+                    id: 300
+                    link: {{ ansible_facts['default_ipv4']['interface'] }}
+                    dhcp4: false
+                    dhcp6: false
+                    accept-ra: false
+                    link-local: []
+                    optional: true
+            owner: root
+            group: root
+            mode: "0600"
+          register: netplan_vlans
+          tags: [netplan]
+
+        - name: System Configuration (2) | Netplan Apply
+          ansible.builtin.command: netplan apply
+          when: netplan_vlans is changed
+          tags: [netplan]
+
+        - name: System Configuration (2) | Create cni bin parent directory
+          file:
+            path: /opt/cni
+            state: directory
+            owner: root
+            group: root
+            mode: '0755'
+
+        - name: System Configuration (2) | Link cni bin
+          file:
+            src: /var/lib/rancher/k3s/data/cni/
+            dest: /opt/cni/bin
+            state: link
+            force: yes
+
+        - name: System Configuration (2) | Create cni config directory
+          file:
+            path: /etc/cni
+            state: directory
+            owner: root
+            group: root
+            mode: '0755'
+
+        # The link target only exists once k3s has run. Linking to a missing
+        # directory leaves /etc/cni/net.d dangling, containerd's mkdir of it then
+        # fails ("file exists") and the CRI plugin never loads on a fresh node.
+        - name: System Configuration (2) | Create k3s cni config directory
+          file:
+            path: /var/lib/rancher/k3s/agent/etc/cni/net.d
+            state: directory
+            owner: root
+            group: root
+            mode: '0755'
+
+        - name: System Configuration (2) | Link cni config dir
+          file:
+            src: /var/lib/rancher/k3s/agent/etc/cni/net.d/
+            dest: /etc/cni/net.d
+            state: link
+            force: yes

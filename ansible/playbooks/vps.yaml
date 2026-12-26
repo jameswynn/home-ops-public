@@ -1,0 +1,335 @@
+---
+# Host config for the off-cluster `vps` group (heimdall): admin SSH access,
+# memory guardrails and the reboot-required metric.
+#
+# Deliberately small. prepare.yaml is k3s node prep (multipathd off, CNI symlinks,
+# dm_crypt, k3s packages) and must never run here.
+#
+# SSH: until 2026-11-10 the only interactive path to heimdall was Tailscale SSH
+# and the only authorized_keys entry was the doco-cd deploy key
+# (command=/from=/restrict). When the tailnet node key expired, every admin path
+# went with it and recovery needed the OVH KVM. Not `exclusive`: the restricted
+# deploy key (docker/vps/README.md) is managed by hand and must survive this play.
+#
+# Memory: 8 GB, no swap, and (until #2539) one unlimited container. The
+# 2026-11-05..10 OOM storm killed whichever daemon had the biggest RSS. Three
+# layers, cheapest first:
+#   - mem_limit on dind (docker/vps/04-runner) — the actual fix, in compose.
+#   - 2 GB zram swap: compressed in RAM, never touches the OVH virtio disk (which
+#     is why not a swapfile and not zswap). Cold pages from the long-running
+#     daemons go there; a spike becomes slowness instead of a kill, so the box
+#     keeps reporting long enough to be alerted on.
+#   - systemd-oomd: kills by cgroup memory *pressure* before the kernel's
+#     RSS-based pick, so under contention the busiest cgroup (a docker scope)
+#     goes, not tailscaled.
+# prepare.yaml disables swap on the k3s nodes because kubelet requires it; that
+# is a kubelet constraint, not a policy, and does not apply here.
+#
+# First run, before the key exists on the host, goes over Tailscale SSH:
+#   ansible-playbook playbooks/vps.yaml -e ansible_host=heimdall -e ansible_port=22
+# After that the inventory's public IP:42222 works directly (`task ansible:vps`).
+- hosts: vps
+  become: false
+  gather_facts: false
+  tasks:
+    - name: Admin SSH | Add public_ssh_keys to {{ ansible_user }}
+      ansible.posix.authorized_key:
+        user: "{{ ansible_user }}"
+        state: present
+        key: "{{ item }}"
+      loop: "{{ public_ssh_keys | default([]) }}"
+
+    # Identified by its restrictions, not its comment or key material: both change
+    # on rotation, the options are what the README says to keep. Must be an active
+    # (uncommented) line starting with exactly those options.
+    - name: Admin SSH | Restricted deploy key is still present
+      ansible.builtin.command:
+        cmd: >-
+          grep -cE '^command="/home/{{ ansible_user }}/home-ops/docker/update-doco-cd.sh vps",from="172\.31\.255\.0/24",restrict ssh-'
+          /home/{{ ansible_user }}/.ssh/authorized_keys
+      register: deploy_key
+      changed_when: false
+      failed_when: deploy_key.stdout | int != 1
+
+    # Port 22 drew constant scanning for no benefit; 42222 is the only public sshd
+    # port. Tailscale SSH is served by tailscaled, not this socket, so it is
+    # unaffected, and the vps runner's deploy job dials 172.31.255.1:42222.
+    # `zz-` sorts after the distro's generated addresses.conf and any hand-made
+    # override.conf, so the empty ListenStream= resets whatever they declared.
+    # Both address families are spelled out: the stock unit sets
+    # BindIPv6Only=ipv6-only, so a bare `ListenStream=42222` binds [::] alone and
+    # refuses every IPv4 connection. That locked out public SSH on 2026-12-19.
+    - name: Admin SSH | ssh.socket drop-in directory
+      become: true
+      ansible.builtin.file:
+        path: /etc/systemd/system/ssh.socket.d
+        state: directory
+        mode: "0755"
+
+    - name: Admin SSH | ssh.socket listens on 42222 only
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/ssh.socket.d/zz-listen.conf
+        mode: "0644"
+        content: |
+          # Managed by ansible/playbooks/vps.yaml
+          [Socket]
+          ListenStream=
+          ListenStream=0.0.0.0:42222
+          ListenStream=[::]:42222
+
+    # Driven by the live listeners, not by whether the file changed: a run that
+    # died between writing the drop-in and restarting the socket would otherwise
+    # leave port 22 open with nothing left to trigger the restart.
+    # Read from the kernel (ss), not from the unit's Listen property, which only
+    # repeats the configuration.
+    - name: Admin SSH | Current listeners
+      become: true
+      ansible.builtin.command:
+        cmd: ss -H -tln
+      register: ssh_listen
+      changed_when: false
+
+    # daemon_reload first so the drop-in is read. Established sessions, including
+    # this one, are separate processes and survive the socket restart.
+    - name: Admin SSH | Restart ssh.socket when listeners differ
+      become: true
+      ansible.builtin.systemd:
+        name: ssh.socket
+        state: restarted
+        daemon_reload: true
+      when: >-
+        ssh_listen.stdout is not search(' 0\.0\.0\.0:42222 ')
+        or ssh_listen.stdout is not search(' \[::\]:42222 ')
+        or ssh_listen.stdout is search(':22 ')
+
+    - name: Admin SSH | Only port 42222 is listening, on IPv4 and IPv6
+      become: true
+      ansible.builtin.command:
+        cmd: ss -H -tln
+      register: ssh_listen_after
+      changed_when: false
+      failed_when: >-
+        ssh_listen_after.stdout is not search(' 0\.0\.0\.0:42222 ')
+        or ssh_listen_after.stdout is not search(' \[::\]:42222 ')
+        or ssh_listen_after.stdout is search(':22 ')
+
+    # A fresh connection from outside, which the tasks above cannot prove: they
+    # ride the SSH session opened before the socket was restarted.
+    - name: Admin SSH | sshd answers a new connection on the public address
+      delegate_to: localhost
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host }}"
+        port: 42222
+        search_regex: "^SSH-2.0-"
+        timeout: 20
+
+    # zram.ko ships in linux-modules-<kernel> on 26.04 (7.x kernels), so it comes
+    # with every kernel; the linux-modules-extra package that carried it on 25.04
+    # no longer exists for them. The check fails early and clearly if that changes.
+    - name: Memory | zram kernel module is available
+      ansible.builtin.command:
+        cmd: modinfo -n zram
+      changed_when: false
+
+    - name: Memory | zram-tools, systemd-oomd
+      become: true
+      ansible.builtin.apt:
+        name:
+          - zram-tools
+          # separate package on Ubuntu server; not part of systemd itself
+          - systemd-oomd
+        state: present
+        update_cache: true
+        cache_valid_time: 86400
+
+    - name: Memory | zramswap config (2 GiB zstd, priority 100)
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/default/zramswap
+        mode: "0644"
+        content: |
+          # Managed by ansible/playbooks/vps.yaml
+          ALGO=zstd
+          SIZE=2048
+          PRIORITY=100
+      notify: Restart zramswap
+
+    - name: Memory | zramswap enabled
+      become: true
+      ansible.builtin.systemd:
+        name: zramswap
+        enabled: true
+        state: started
+
+    # swappiness=100: zram is RAM, paging to it is cheaper than dropping page
+    # cache, so treat anon and file pages alike. page-cluster=0: no readahead on
+    # a device with no seek cost.
+    - name: Memory | sysctls for zram
+      become: true
+      ansible.posix.sysctl:
+        name: "{{ item.name }}"
+        value: "{{ item.value }}"
+        sysctl_file: /etc/sysctl.d/90-zram.conf
+        reload: true
+      loop:
+        - { name: vm.swappiness, value: "100" }
+        - { name: vm.page-cluster, value: "0" }
+
+    - name: Memory | systemd drop-in directories
+      become: true
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - /etc/systemd/oomd.conf.d
+        - /etc/systemd/system/system.slice.d
+        - /etc/systemd/system/tailscaled.service.d
+        - /etc/systemd/system/ssh.service.d
+        - /etc/systemd/system/docker.service.d
+        - /etc/systemd/system/containerd.service.d
+
+    - name: Memory | systemd-oomd config
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/systemd/oomd.conf.d/10-vps.conf
+        mode: "0644"
+        content: |
+          # Managed by ansible/playbooks/vps.yaml
+          [OOM]
+          DefaultMemoryPressureDurationSec=20s
+      notify: Restart systemd-oomd
+
+    # oomd only acts on slices that opt in. Docker (systemd cgroup driver) puts
+    # every container in a docker-<id>.scope under system.slice, so opting in
+    # system.slice is what makes a container the kill candidate. 60% pressure for
+    # 20s is "something is thrashing", well before the kernel OOM killer.
+    - name: Memory | system.slice opts in to oomd pressure kills
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/system.slice.d/10-oomd.conf
+        mode: "0644"
+        content: |
+          # Managed by ansible/playbooks/vps.yaml
+          [Slice]
+          ManagedOOMMemoryPressure=kill
+          ManagedOOMMemoryPressureLimit=60%
+      notify: Reload systemd
+
+    # Opting in system.slice makes EVERY child eligible, chosen by reclaim
+    # activity — tailscaled and sshd included, which would recreate the exact
+    # failure this is for. `omit` removes them from the candidate list.
+    # docker/containerd are omitted because killing dockerd takes every
+    # container down at once (edge included); the per-container docker-*.scopes
+    # stay eligible, which is where the pressure actually comes from.
+    - name: Memory | critical services omitted from oomd
+      become: true
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item }}.d/10-oomd.conf"
+        mode: "0644"
+        content: |
+          # Managed by ansible/playbooks/vps.yaml
+          [Service]
+          ManagedOOMPreference=omit
+      loop:
+        - tailscaled.service
+        - ssh.service
+        - docker.service
+        - containerd.service
+      notify: Reload systemd
+
+    - name: Memory | systemd-oomd enabled
+      become: true
+      ansible.builtin.systemd:
+        name: systemd-oomd
+        enabled: true
+        state: started
+
+    # Nothing reboots this host for us (kured covers only the k3s nodes), so a
+    # pending kernel or libc update is reported instead: a timer writes
+    # node_reboot_required where node-exporter's textfile collector reads it
+    # (docker/vps/05-observability), and Prometheus alerts on it.
+    - name: Reboot metric | textfile collector directory
+      become: true
+      ansible.builtin.file:
+        path: /var/lib/node_exporter/textfile
+        state: directory
+        mode: "0755"
+
+    - name: Reboot metric | script
+      become: true
+      ansible.builtin.copy:
+        src: ../files/reboot-required-metric.sh
+        dest: /usr/local/sbin/reboot-required-metric
+        mode: "0755"
+
+    - name: Reboot metric | service unit
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/reboot-required-metric.service
+        mode: "0644"
+        content: |
+          # Managed by ansible/playbooks/vps.yaml
+          [Unit]
+          Description=Write node_reboot_required for node-exporter
+
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/sbin/reboot-required-metric /var/lib/node_exporter/textfile
+      notify: Reload systemd
+
+    # The alert on a stale file allows an hour, so ten minutes leaves room for
+    # several missed runs.
+    - name: Reboot metric | timer unit
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/reboot-required-metric.timer
+        mode: "0644"
+        content: |
+          # Managed by ansible/playbooks/vps.yaml
+          [Unit]
+          Description=Refresh node_reboot_required every ten minutes
+
+          [Timer]
+          OnBootSec=1min
+          OnUnitActiveSec=10min
+
+          [Install]
+          WantedBy=timers.target
+      notify: Reload systemd
+
+    - name: Reboot metric | units are loaded before the timer starts
+      ansible.builtin.meta: flush_handlers
+
+    - name: Reboot metric | timer enabled
+      become: true
+      ansible.builtin.systemd:
+        name: reboot-required-metric.timer
+        enabled: true
+        state: started
+
+    # Also proves the script works here rather than leaving that to the timer.
+    - name: Reboot metric | first value
+      become: true
+      ansible.builtin.command:
+        cmd: /usr/local/sbin/reboot-required-metric /var/lib/node_exporter/textfile
+        creates: /var/lib/node_exporter/textfile/reboot.prom
+
+  handlers:
+    - name: Restart zramswap
+      become: true
+      ansible.builtin.systemd:
+        name: zramswap
+        state: restarted
+
+    - name: Reload systemd
+      become: true
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Restart systemd-oomd
+      become: true
+      ansible.builtin.systemd:
+        name: systemd-oomd
+        state: restarted
