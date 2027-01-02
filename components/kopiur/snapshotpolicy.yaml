@@ -1,0 +1,76 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.home-operations.com/kopiur.home-operations.com/snapshotpolicy_v1alpha1.json
+apiVersion: kopiur.home-operations.com/v1alpha1
+kind: SnapshotPolicy
+metadata:
+  name: "${APP}"
+spec:
+  repository:
+    kind: ClusterRepository
+    name: nas
+  # Continue the VolSync (perfectra1n fork) lineage `<app>@<namespace>:/data`
+  # so history and retention carry over. kopiur's default hostname is already
+  # the namespace; username and path must be pinned.
+  identity:
+    username: "${APP}"
+  sources:
+    - pvc:
+        name: "${KOPIUR_CLAIM:=${APP}}"
+      sourcePathOverride: /data
+      # Read-write so the kubelet applies the mover's fsGroup (chgrp + g+rw) to
+      # the *staged* clone, letting the uid-1000 mover read apps whose files are
+      # 0600 under another uid (saam: 10001). A read-only mount skips that walk
+      # and the backup fails with permission denied. Only the throwaway staged
+      # PVC is rewritten; never the live volume. Safe ONLY with copyMethod
+      # Snapshot/Clone: Direct would chgrp the live volume. This is what VolSync
+      # did implicitly (it mounted its clone read-write).
+      readOnly: false
+  copyMethod: Snapshot
+  volumeSnapshotClassName: "${KOPIUR_SNAPSHOTCLASS:=longhorn-snapclass}"
+  # Stage clones on a 1-replica Longhorn class whose nodeSelector excludes
+  # muspelheim (core/longhorn-system/longhorn/app/storageclass-kopiur-staging.yaml).
+  staging:
+    storageClassName: "${KOPIUR_STAGING_STORAGECLASS:=longhorn-kopiur-staging}"
+  compression:
+    compressor: zstd-fastest
+  upload:
+    maxParallelFileReads: 2
+  # keepHourly buckets by snapshot *completion* hour, keeping the newest per
+  # hour. A run scheduled late in the hour (H lands on :5x) whose staging and
+  # upload push completion past :00 shares an hour with the next run and gets
+  # pruned: clickhouse, home-assistant and ntfy each lost 1-2 hourlies a day.
+  # keepLatest keeps the last 24 runs outright; the buckets are a union.
+  retention:
+    keepLatest: 24
+    keepHourly: 24
+    keepDaily: 7
+  # Daily quick verification: `kopia snapshot verify` for this policy's snapshots,
+  # checking every referenced blob exists and fully reading a random 10% of
+  # files (so each file is read back roughly every 10 days). 14:H UTC is clear
+  # of kured (08-11 UTC), full kopiur maintenance (02-03 UTC) and the B2 sync
+  # (19:30-23:00 UTC); H spreads apps over the hour. No
+  # deep (scratch-restore) tier: its emptyDir default would land forgejo-sized
+  # restores on node ephemeral storage.
+  verification:
+    verifyFilesPercent: ${KOPIUR_VERIFY_FILES_PERCENT:=10}
+    quick:
+      schedule:
+        cron: "${KOPIUR_VERIFY_CRON:=H 14 * * *}"
+        timezone: Etc/UTC
+  mover:
+    cache:
+      capacity: "${KOPIUR_CACHE_CAPACITY:=5Gi}"
+      mode: "${KOPIUR_CACHE_MODE:=Persistent}"
+      storageClassName: "${KOPIUR_CACHE_STORAGECLASS:=local-path}"
+    podSecurityContext:
+      runAsUser: ${KOPIUR_PUID:=1000}
+      runAsGroup: ${KOPIUR_PGID:=1000}
+      fsGroup: ${KOPIUR_PGID:=1000}
+      # Skip the recursive walk when the staged volume's root is already 1000.
+      # Set KOPIUR_FSGROUP_CHANGE_POLICY=Always when files are 0600 but the
+      # root already matches (home-assistant: root:1000 .storage/auth etc.):
+      # OnRootMismatch then never adds g+rw and the mover gets EACCES.
+      fsGroupChangePolicy: "${KOPIUR_FSGROUP_CHANGE_POLICY:=OnRootMismatch}"
+    securityContext:
+      runAsUser: ${KOPIUR_PUID:=1000}
+      runAsGroup: ${KOPIUR_PGID:=1000}

@@ -1,0 +1,29 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/cilium.io/ciliumnetworkpolicy_v2.json
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: home-assistant-ingress
+spec:
+  description: The code-server sidecar can edit /config and has no login of its own; only the envoy-internal pods, which enforce forward-auth, may reach it (#2072).
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: home-assistant
+      app.kubernetes.io/controller: app
+  ingress:
+    # Home Assistant itself has its own login.
+    - fromEntities:
+        - cluster
+      toPorts:
+        - ports:
+            - port: "8123"
+              protocol: TCP
+    - fromEndpoints:
+        - matchLabels:
+            app.kubernetes.io/name: envoy
+            gateway.envoyproxy.io/owning-gateway-name: envoy-internal
+            "k8s:io.kubernetes.pod.namespace": networking
+      toPorts:
+        - ports:
+            - port: "8081"
+              protocol: TCP

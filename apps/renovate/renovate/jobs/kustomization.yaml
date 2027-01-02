@@ -1,0 +1,19 @@
+---
+# yaml-language-server: $schema=https://json.schemastore.org/kustomization
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - forgejo.yaml
+  - garage.yaml
+  - referencegrant.yaml
+  - secret.sops.yaml
+configMapGenerator:
+  - name: renovate-loki-rules
+    files:
+      - renovate.yaml=./resources/lokirule.yaml
+    options:
+      # The Loki sidecar names the rule file after the key, so a hashed name
+      # would leave two ConfigMaps fighting over one file on every change.
+      disableNameSuffixHash: true
+      labels:
+        loki_rule: "true"

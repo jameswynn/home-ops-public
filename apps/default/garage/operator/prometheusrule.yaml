@@ -1,0 +1,69 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/monitoring.coreos.com/prometheusrule_v1.json
+#
+# A bucket at its quota rejects every write and nothing else says why: Loki drops
+# logs (28 hours on 2026-11-14) and CNPG stops archiving WAL (2026-11-04, and
+# 2026-11-19 to 12-02).
+#
+# kube-state-metrics exports the quota from each GarageBucket's spec and the size
+# from status.quotaUsage, which garage-operator refreshes
+# (core/monitoring/kube-prometheus-stack).
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: garage-bucket-quota
+spec:
+  groups:
+    - name: garage-bucket-quota.rules
+      rules:
+        - alert: GarageBucketQuotaNearlyFull
+          expr: |
+            max by (namespace, name) (kube_customresource_garage_bucket_size_bytes)
+            / max by (namespace, name) (kube_customresource_garage_bucket_quota_bytes) > 0.8
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: "Garage bucket {{ $labels.namespace }}/{{ $labels.name }} is at {{ $value | humanizePercentage }} of its quota"
+            description: >-
+              At 100% every write to this bucket fails. Find out what grew, then
+              clean up or raise spec.quotas.maxSize.
+            runbook_url: https://forge.wynning.tech/james/home-ops/src/branch/main/troubleshooting.md#garage-bucket-at-its-quota
+
+        - alert: GarageBucketQuotaCritical
+          expr: |
+            max by (namespace, name) (kube_customresource_garage_bucket_size_bytes)
+            / max by (namespace, name) (kube_customresource_garage_bucket_quota_bytes) > 0.95
+          for: 15m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Garage bucket {{ $labels.namespace }}/{{ $labels.name }} is at {{ $value | humanizePercentage }} of its quota"
+            description: >-
+              Writes to this bucket are failing or about to: logs and backups that
+              can't be written are lost. Raise spec.quotas.maxSize first, then find
+              out what grew.
+            runbook_url: https://forge.wynning.tech/james/home-ops/src/branch/main/troubleshooting.md#garage-bucket-at-its-quota
+
+        # Without a size the alerts above can never fire. Either one bucket has a
+        # quota but garage-operator reports no usage for it, or every metric is
+        # gone: kube-state-metrics reads one CRD version, and an operator upgrade
+        # can stop serving it, as 0.10.0 did with v1alpha1.
+        - alert: GarageBucketQuotaMetricsMissing
+          expr: |
+            max by (namespace, name) (kube_customresource_garage_bucket_quota_bytes)
+            unless on (namespace, name) kube_customresource_garage_bucket_size_bytes
+            or absent(kube_customresource_garage_bucket_quota_bytes)
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: >-
+              Garage quota usage is not being reported for
+              {{ if $labels.name }}bucket {{ $labels.namespace }}/{{ $labels.name }}{{ else }}any bucket{{ end }}
+            description: >-
+              It would fill up without an alert. For one bucket, check its status
+              and the garage-operator log. For all of them, check that the
+              GarageBucket version in kube-state-metrics' customResourceState
+              config is still served by the CRD.
+            runbook_url: https://forge.wynning.tech/james/home-ops/src/branch/main/troubleshooting.md#garage-bucket-at-its-quota

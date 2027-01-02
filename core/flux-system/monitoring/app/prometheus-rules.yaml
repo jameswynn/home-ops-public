@@ -1,0 +1,75 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/monitoring.coreos.com/prometheusrule_v1.json
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: flux
+  namespace: flux-system
+spec:
+  groups:
+    - name: flux.rules
+      rules:
+        # - alert: FluxInstanceAbsent
+        #   expr: |
+        #     absent(flux_instance_info{exported_namespace="flux-system", name="flux"})
+        #   for: 5m
+        #   annotations:
+        #     summary: >-
+        #       Flux instance metric is missing
+        #   labels:
+        #     severity: critical
+
+        # - alert: FluxInstanceNotReady
+        #   expr: |
+        #     flux_instance_info{exported_namespace="flux-system", name="flux", ready!="True"}
+        #   for: 5m
+        #   annotations:
+        #     summary: >-
+        #       Flux instance {{ $labels.name }} is not ready
+        #   labels:
+        #     severity: critical
+        # flux-operator exports flux_resource_info; the Flux controllers dropped
+        # gotk_reconcile_condition. `namespace` is flux-operator's own, the
+        # object's is `exported_namespace`.
+        #
+        # ready!="True" and not ready="False": a release that keeps retrying goes
+        # back and forth between False and Unknown (in progress), which would
+        # reset the timer. 30m is longer than the longest HelmRelease timeout
+        # (20m), so a slow upgrade doesn't fire.
+        #
+        # This is the only notification for Flux failures. Flux's own error
+        # events (notification-controller Alert -> Alertmanager) are not
+        # forwarded: they have no `for`, so every etcd or API server hiccup
+        # became one push per Kustomization (FluxKustomizationProgressing,
+        # ...Buildfailed), and one stuck release pushed on every retry.
+        - alert: FluxReconciliationFailure
+          annotations:
+            summary: >-
+              {{ $labels.kind }} {{ $labels.exported_namespace }}/{{ $labels.name }} has not been ready for more than 30 minutes.
+            description: >-
+              Changes in git are not reaching it. The reason is in `kubectl -n
+              {{ $labels.exported_namespace }} describe {{ $labels.kind }}
+              {{ $labels.name }}`. If several fire together, start with the one
+              that is not waiting on a dependency.
+          expr: |
+            max by (kind, exported_namespace, name) (
+              flux_resource_info{ready!="True", suspended!="True"}
+            )
+          for: 30m
+          labels:
+            severity: critical
+
+        # Without the metric the alert above can never fire, and nothing shows it.
+        - alert: FluxResourceMetricsMissing
+          annotations:
+            summary: >-
+              Flux reports no resource status, so failed reconciliations go unnoticed.
+            description: >-
+              flux_resource_info has been missing for 30 minutes. Check that
+              flux-operator runs and that Prometheus scrapes it. After a
+              flux-operator upgrade, check whether the metric was renamed.
+          expr: |
+            absent(flux_resource_info)
+          for: 30m
+          labels:
+            severity: warning

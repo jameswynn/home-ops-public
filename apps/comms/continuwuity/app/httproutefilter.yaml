@@ -1,0 +1,15 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/gateway.envoyproxy.io/httproutefilter_v1alpha1.json
+# Referenced by the `metrics-block` HTTPRoute: /_continuwuity/metrics is served on
+# the main listener with no token, so both gateways answer it with a plain 404.
+# Prometheus scrapes the Service directly and never goes through a gateway.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: HTTPRouteFilter
+metadata:
+  name: continuwuity-metrics-blocked
+spec:
+  directResponse:
+    statusCode: 404
+    body:
+      type: Inline
+      inline: "404 page not found"

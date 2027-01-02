@@ -1,0 +1,209 @@
+---
+# Cluster access for the Hermes "roberto" profile (off-cluster), used to help
+# debug. The kubeconfig is built from the token Secret below; revoke it by
+# deleting the Secret (the controller re-issues a new token).
+#
+# Read-only cluster-wide, never Secrets. RBAC cannot express "everything but
+# secrets", so core resources are listed by name and every other API group is
+# listed explicitly; a CRD group added later is not readable until it is added
+# here. Deliberately left out:
+#   - generators.external-secrets.io: GeneratorState holds generated passwords
+#     and tokens.
+#   - aquasecurity.github.io: ExposedSecretReports carry the matched secrets.
+#   - authentication/authorization.k8s.io: create-only review APIs.
+# Writes are limited to Flux reconcile and deleting pods. No exec, and no
+# port-forward: forwarding skips gateway auth, and pods such as Loki
+# (auth_enabled: false) and home-assistant's code-server (--auth none) trust
+# anything that reaches them.
+# The one exception is GET through the service proxy to Prometheus, granted in
+# core/monitoring/kube-prometheus-stack/app/roberto-rbac.yaml.
+#
+# The Flux patch grant is narrowed by the ValidatingAdmissionPolicy at the end
+# of this file: RBAC alone would let roberto rewrite a Kustomization's spec
+# (patches, path, substituteFrom) or a source's URL, which the Flux
+# controllers would then apply with their own cluster-admin rights.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: roberto
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: roberto-sa-token
+  annotations:
+    kubernetes.io/service-account.name: roberto
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: roberto-debug
+rules:
+  - apiGroups: [""]
+    resources:
+      - componentstatuses
+      - configmaps
+      - endpoints
+      - events
+      - limitranges
+      - namespaces
+      - nodes
+      - persistentvolumeclaims
+      - persistentvolumes
+      - pods
+      - pods/log
+      - podtemplates
+      - replicationcontrollers
+      - resourcequotas
+      - serviceaccounts
+      - services
+    verbs: [get, list, watch]
+  - apiGroups:
+      - acme.cert-manager.io
+      - admissionregistration.k8s.io
+      - apiextensions.k8s.io
+      - apiregistration.k8s.io
+      - appprotect.f5.com
+      - appprotectdos.f5.com
+      - apps
+      - argoproj.io
+      - autoscaling
+      - barmancloud.cnpg.io
+      - batch
+      - cert-manager.io
+      - certificates.k8s.io
+      - cilium.io
+      - coordination.k8s.io
+      - deviceplugin.intel.com
+      - discovery.k8s.io
+      - dragonflydb.io
+      - eventing.keda.sh
+      - events.k8s.io
+      - external-secrets.io
+      - external.metrics.k8s.io
+      - externaldns.k8s.io
+      - flowcontrol.apiserver.k8s.io
+      - fluxcd.controlplane.io
+      - fpga.intel.com
+      - garage.rajsingh.info
+      - gateway.envoyproxy.io
+      - gateway.networking.k8s.io
+      - gateway.networking.x-k8s.io
+      - grafana.integreatly.org
+      - groupsnapshot.storage.k8s.io
+      - helm.cattle.io
+      - helm.toolkit.fluxcd.io
+      - image.toolkit.fluxcd.io
+      - k3s.cattle.io
+      - k8s.cni.cncf.io
+      - k8s.nginx.org
+      - keda.sh
+      - kguardian.dev
+      - kopiur.home-operations.com
+      - kustomize.toolkit.fluxcd.io
+      - longhorn.io
+      - metrics.k8s.io
+      - monitoring.coreos.com
+      - monitoring.grafana.com
+      - networking.k8s.io
+      - nfd.k8s-sigs.io
+      - node.k8s.io
+      - notification.toolkit.fluxcd.io
+      - opentelemetry.io
+      - policy
+      - postgresql.cnpg.io
+      - rabbitmq.com
+      - rbac.authorization.k8s.io
+      - renovate-operator.mogenius.com
+      - resource.k8s.io
+      - scheduling.k8s.io
+      - snapshot.storage.k8s.io
+      - source.extensions.fluxcd.io
+      - source.toolkit.fluxcd.io
+      - storage.k8s.io
+      - tailscale.com
+      - toolhive.stacklok.dev
+      - traefik.containo.us
+      - upgrade.cattle.io
+    resources: ["*"]
+    verbs: [get, list, watch]
+  # `flux reconcile` only sets reconcile.fluxcd.io/* annotations; the
+  # admission policy below rejects any other change.
+  - apiGroups: [kustomize.toolkit.fluxcd.io]
+    resources: [kustomizations]
+    verbs: [patch]
+  - apiGroups: [helm.toolkit.fluxcd.io]
+    resources: [helmreleases]
+    verbs: [patch]
+  - apiGroups: [source.toolkit.fluxcd.io]
+    resources: [gitrepositories, ocirepositories, helmrepositories, helmcharts, buckets]
+    verbs: [patch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: roberto-debug
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: roberto-debug
+subjects:
+  - kind: ServiceAccount
+    name: roberto
+    namespace: ai
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: roberto-flux-reconcile-only
+spec:
+  failurePolicy: Fail
+  matchConditions:
+    - name: roberto
+      expression: request.userInfo.username == 'system:serviceaccount:ai:roberto'
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - kustomize.toolkit.fluxcd.io
+          - helm.toolkit.fluxcd.io
+          - source.toolkit.fluxcd.io
+        apiVersions: ["*"]
+        operations: [UPDATE]
+        resources: ["*"]
+  variables:
+    # requestedAt: every `flux reconcile`; forceAt/resetAt: `flux reconcile hr --force/--reset`.
+    - name: allowed
+      expression: >-
+        ['reconcile.fluxcd.io/requestedAt', 'reconcile.fluxcd.io/forceAt', 'reconcile.fluxcd.io/resetAt']
+    - name: newAnn
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    - name: oldAnn
+      expression: "has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+  validations:
+    - expression: object.spec == oldObject.spec
+      message: roberto may only request a reconcile, not change spec
+    - expression: >-
+        (has(object.metadata.labels) ? object.metadata.labels : {}) ==
+        (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&
+        (has(object.metadata.finalizers) ? object.metadata.finalizers : []) ==
+        (has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []) &&
+        (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) ==
+        (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : [])
+      message: roberto may not change labels, finalizers or ownerReferences
+    - expression: >-
+        variables.newAnn.all(k, k in variables.allowed || (k in variables.oldAnn && variables.oldAnn[k] == variables.newAnn[k])) &&
+        variables.oldAnn.all(k, k in variables.allowed || k in variables.newAnn)
+      message: roberto may only set reconcile.fluxcd.io/{requestedAt,forceAt,resetAt}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: roberto-flux-reconcile-only
+spec:
+  policyName: roberto-flux-reconcile-only
+  validationActions: [Deny]

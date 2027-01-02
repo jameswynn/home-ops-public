@@ -1,0 +1,80 @@
+[extend]
+useDefault = true
+
+# disabledRules = [ "generic-api-key" ]
+
+# The rules below cover what must not reach the public mirror but has no default
+# rule. publish.yaml runs this config before it pushes.
+
+[[rules]]
+id = "zigbee-network-key"
+description = "Zigbee network key in plain text"
+regex = '''(?i)network_key["']?\s*[:=]\s*["']?\[?\s*(?:\d{1,3}\s*,\s*){15}\d{1,3}'''
+keywords = ["network_key"]
+
+[[rules]]
+id = "mikrotik-ddns-name"
+description = "MikroTik DDNS name, which contains the router's serial number"
+regex = '''(?i)\b[0-9a-z]{8,}\.sn\.mynetname\.net\b'''
+keywords = ["mynetname"]
+
+# Catches the home WAN address. It changes, so allow the known public addresses
+# instead of naming it here.
+[[rules]]
+id = "public-ipv4"
+description = "Public IPv4 address that is not on the allowlist"
+regex = '''\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b'''
+
+[[rules.allowlists]]
+description = "Private, shared, loopback, link-local, documentation, multicast and reserved ranges"
+regexes = [
+  '''^(?:0|10|127|22[4-9]|2[34]\d|25[0-5])\.''',
+  '''^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.''',
+  '''^169\.254\.''',
+  '''^172\.(?:1[6-9]|2\d|3[01])\.''',
+  '''^192\.168\.''',
+  '''^(?:192\.0\.2|198\.51\.100|203\.0\.113)\.''',
+]
+
+[[rules.allowlists]]
+description = "Public DNS resolvers and heimdall, the VPS every public hostname points at"
+regexes = [
+  '''^1\.[01]\.[01]\.1$''',
+  '''^9\.9\.9\.(?:9|10)$''',
+  '''^149\.112\.112\.112$''',
+  '''^15\.204\.118\.232$''',
+]
+
+[[rules.allowlists]]
+description = "ClickHouse image tag, a four-part version; the tag must be the whole line"
+condition = "AND"
+paths = ['''^apps/plausible/clickhouse/helmrelease\.yaml$''']
+regexTarget = "line"
+regexes = ['''^\s*tag:\s*["']?(?:\d{1,3}\.){3}\d{1,3}(?:-[\w.]+)?(?:@sha256:[0-9a-f]{64})?["']?\s*$''']
+
+[[rules.allowlists]]
+description = "Euro-Office version in its readme; example addresses in GoToSocial's config comments"
+regexes = [
+  '''^9\.3\.4\.37$''',
+  '''^172\.128\.0\.16$''',
+  '''^192\.111\.39\.110$''',
+]
+
+[[allowlists]]
+description = "Bitwarden item IDs in the doco-cd config; they name secrets, they are not secrets"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^docker/(?:nas|vps)/\.doco-cd\.yaml$''']
+regexes = ['''^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$''']
+
+[[allowlists]]
+description = "Ignore local build artifacts (gitignored, never committed)"
+paths = [
+  '''^tmp/''',
+  # Claude Code worktrees: full checkouts of this repo's own branches. The hook
+  # runs `gitleaks dir .`, so every file gets rescanned under a second path,
+  # which can't match the path-keyed fingerprints in .gitleaksignore. The same
+  # content is already scanned at its real path.
+  '''^\.claude/worktrees/''',
+  '''^\.worktrees/''',
+]

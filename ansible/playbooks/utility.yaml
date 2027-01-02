@@ -1,0 +1,404 @@
+---
+# Host config for the off-cluster `utility` group (midgard): a CUPS print server
+# for the USB Dell 1110 and a NUT server for the two APC UPSes on USB.
+#
+# Written for the reinstall onto a current Ubuntu: ansible-core 2.22 needs
+# Python >= 3.9 on the target, and midgard's 20.04 has 3.8, so this cannot run
+# against the old install. The old config is backed up outside git
+# (~/backups/midgard-etc-20261222.tgz on baldur).
+#
+# Keeps what other systems depend on:
+#   - Home Assistant's NUT integration polls this host (from muspelheim) by UPS
+#     name, with one of the upsd users below. Names and passwords are unchanged
+#     from the old install; the passwords are in host_vars/midgard.sops.yaml.
+#   - Workstations print to the shared queue over IPP on 631.
+#   - homepage links http://10.10.2.2:631; Gatus/blackbox only ping the host.
+#
+# Deliberate changes from the old install:
+#   - cups-browsed removed: on the print server it only re-imported this host's
+#     own share as a duplicate queue (Dell_Laser_Printer_1110_midgard).
+#   - The UPSes are matched by product string, not serial: the 850G2 reports an
+#     empty USB serial, and both share vendor/product IDs, so a serial or ID match
+#     could bind the wrong unit.
+#   - upsmon logs in as admin with admin's own password and the `upsmon primary`
+#     role. The old upsmon.conf sent monuser's password, which NUT 2.7 never
+#     checked; monuser's bogus `admin master` line is now `upsmon secondary`.
+#   - nut-cgi serves upsstats only. upsset (which changes UPS settings) was
+#     enabled behind Apache with no authentication; it stays disabled.
+#
+# Run: task ansible:utility
+- hosts: utility
+  become: true
+  gather_facts: true
+  vars:
+    utility_printers:
+      - name: Dell_Laser_Printer_1110
+        info: Dell Laser Printer 1110
+        location: midgard
+        uri: usb://Dell/Laser%20Printer%201110?serial=4Q4V0C1.........
+        # GDI/QPDL printer: no driverless IPP, needs splix.
+        model: drv:///splix-dell.drv/1110.ppd
+        default: true
+    # `product` is a regular expression on the USB product string.
+    nut_ups:
+      - name: apc-workstations
+        desc: APC 850G2 - Workstations
+        product: "^Back-UPS ES 850G2"
+      - name: apc-network
+        desc: APC 600M1 - Network
+        product: "^Back-UPS ES 600M1"
+    utility_nut_cgi: true
+  pre_tasks:
+    # Python < 3.9 (the old 20.04 install) already stops at fact gathering.
+    - name: Preflight | Ubuntu
+      ansible.builtin.assert:
+        that: ansible_distribution == "Ubuntu"
+        fail_msg: >-
+          {{ inventory_hostname }} runs {{ ansible_distribution }}; the package
+          names and NUT unit layout here are Ubuntu's.
+
+    - name: Preflight | NUT passwords are set (host_vars sops)
+      ansible.builtin.assert:
+        that:
+          - nut_admin_password | default('') | length > 0
+          - nut_monuser_password | default('') | length > 0
+        quiet: true
+
+  tasks:
+    - name: Packages | CUPS, splix, NUT
+      ansible.builtin.apt:
+        name: "{{ ['cups', 'printer-driver-splix', 'avahi-daemon', 'nut-server', 'nut-client']
+          + (['nut-cgi', 'apache2'] if utility_nut_cgi else []) }}"
+        state: present
+        update_cache: true
+        cache_valid_time: 86400
+
+    - name: Packages | cups-browsed absent
+      ansible.builtin.apt:
+        name: cups-browsed
+        state: absent
+
+    # --- CUPS -----------------------------------------------------------------
+
+    - name: CUPS | Services running
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop:
+        - cups
+        - avahi-daemon
+
+    # cupsctl edits cupsd.conf (Port 631, Browsing On, Allow @LOCAL) and restarts
+    # cupsd itself; that is the whole difference from the stock config.
+    - name: CUPS | Current server settings
+      ansible.builtin.command:
+        cmd: cupsctl
+      register: cups_settings
+      changed_when: false
+
+    - name: CUPS | Share printers on the local network
+      ansible.builtin.command:
+        cmd: cupsctl --share-printers
+      when: "'_share_printers=1' not in cups_settings.stdout_lines"
+      changed_when: true
+
+    # cupsctl restarts cupsd asynchronously; lpadmin would fail until it is back.
+    - name: CUPS | Scheduler answering
+      ansible.builtin.command:
+        cmd: lpstat -r
+      register: cups_up
+      until: "'scheduler is running' in cups_up.stdout"
+      retries: 15
+      delay: 2
+      changed_when: false
+
+    - name: CUPS | Existing queues
+      ansible.builtin.command:
+        cmd: lpstat -v
+      register: cups_queues
+      changed_when: false
+      failed_when: false
+
+    # Created once with every option; an existing queue only gets its device
+    # URI corrected, so a queue tuned by hand in the web UI is left alone.
+    - name: CUPS | Create queue
+      ansible.builtin.command:
+        argv:
+          - lpadmin
+          - -p
+          - "{{ item.name }}"
+          - -E
+          - -v
+          - "{{ item.uri }}"
+          - -m
+          - "{{ item.model }}"
+          - -D
+          - "{{ item.info }}"
+          - -L
+          - "{{ item.location }}"
+          - -o
+          - printer-is-shared=true
+          - -o
+          - printer-error-policy=retry-job
+      loop: "{{ utility_printers }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when: >-
+        ("device for " ~ item.name ~ ":") not in cups_queues.stdout
+      changed_when: true
+
+    - name: CUPS | Correct device URI
+      ansible.builtin.command:
+        argv:
+          - lpadmin
+          - -p
+          - "{{ item.name }}"
+          - -v
+          - "{{ item.uri }}"
+      loop: "{{ utility_printers }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when:
+        - >-
+          ("device for " ~ item.name ~ ":") in cups_queues.stdout
+        - >-
+          ("device for " ~ item.name ~ ": " ~ item.uri) not in cups_queues.stdout_lines
+      changed_when: true
+
+    - name: CUPS | Default destination
+      ansible.builtin.command:
+        cmd: lpstat -d
+      register: cups_default
+      changed_when: false
+      failed_when: false
+
+    - name: CUPS | Set default destination
+      ansible.builtin.command:
+        argv:
+          - lpadmin
+          - -d
+          - "{{ item.name }}"
+      loop: "{{ utility_printers | selectattr('default', 'defined') | selectattr('default') }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when: >-
+        ("system default destination: " ~ item.name) not in cups_default.stdout
+      changed_when: true
+
+    # --- NUT ------------------------------------------------------------------
+
+    - name: NUT | Config files
+      ansible.builtin.copy:
+        dest: "/etc/nut/{{ item.file }}"
+        owner: root
+        group: nut
+        mode: "{{ item.mode }}"
+        content: "{{ item.content }}"
+      loop:
+        - file: nut.conf
+          mode: "0640"
+          content: |
+            # Managed by ansible/playbooks/utility.yaml
+            MODE=netserver
+        - file: ups.conf
+          mode: "0640"
+          content: |
+            # Managed by ansible/playbooks/utility.yaml
+            maxretry = 3
+            {% for u in nut_ups %}
+
+            [{{ u.name }}]
+                driver = "usbhid-ups"
+                port = "auto"
+                vendorid = "051D"
+                productid = "0002"
+                product = "{{ u.product }}"
+                desc = "{{ u.desc }}"
+            {% endfor %}
+        - file: upsd.conf
+          mode: "0640"
+          content: |
+            # Managed by ansible/playbooks/utility.yaml
+            # Home Assistant (cluster) polls this over the LAN.
+            LISTEN 0.0.0.0 3493
+            LISTEN :: 3493
+        - file: hosts.conf
+          mode: "0644"
+          content: |
+            # Managed by ansible/playbooks/utility.yaml (nut-cgi upsstats)
+            {% for u in nut_ups %}
+            MONITOR {{ u.name }}@localhost "{{ u.desc }}"
+            {% endfor %}
+      loop_control:
+        label: "{{ item.file }}"
+      notify: Restart NUT
+
+    # Separate from the files above so only these hide their output: a loop's
+    # result includes each item, i.e. the rendered passwords, at -v; diff: false
+    # alone does not cover that. A failure here shows no detail; rerun this task
+    # with no_log removed on a trusted terminal to debug.
+    - name: NUT | Credential files
+      ansible.builtin.copy:
+        dest: "/etc/nut/{{ item.file }}"
+        owner: root
+        group: nut
+        mode: "0640"
+        content: "{{ item.content }}"
+      diff: false
+      no_log: true
+      loop:
+        - file: upsd.users
+          content: |
+            # Managed by ansible/playbooks/utility.yaml
+            [admin]
+                password = {{ nut_admin_password }}
+                actions = SET
+                instcmds = ALL
+                upsmon primary
+
+            [monuser]
+                password = {{ nut_monuser_password }}
+                upsmon secondary
+        # Shuts this host down only when the UPSes still able to power it total
+        # less than MINSUPPLIES: each counts 1, so both must be critical
+        # (on battery and low). The 850G2 alone going low never triggers it.
+        - file: upsmon.conf
+          content: |
+            # Managed by ansible/playbooks/utility.yaml
+            {% for u in nut_ups %}
+            MONITOR {{ u.name }}@localhost 1 admin {{ nut_admin_password }} primary
+            {% endfor %}
+            MINSUPPLIES 1
+            SHUTDOWNCMD "/sbin/shutdown -h +0"
+            POLLFREQ 5
+            POLLFREQALERT 5
+            HOSTSYNC 15
+            DEADTIME 15
+            POWERDOWNFLAG /etc/killpower
+            RBWARNTIME 43200
+            NOCOMMWARNTIME 300
+            FINALDELAY 5
+      loop_control:
+        label: "{{ item.file }}"
+      notify: Restart NUT
+
+    # Debian's NUT generates one nut-driver@<ups> unit per ups.conf section; a
+    # driver for a UPS that is unplugged fails and is reported below. The
+    # enumerator is a oneshot (inactive between runs), so it is only enabled
+    # here; the Restart NUT handler runs it when ups.conf changes.
+    - name: NUT | Driver enumerator enabled
+      ansible.builtin.systemd:
+        name: nut-driver-enumerator.service
+        enabled: true
+
+    - name: NUT | Services running
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop:
+        - nut-server.service
+        - nut-monitor.service
+
+    # --- nut-cgi --------------------------------------------------------------
+
+    - name: nut-cgi | Enable Apache CGI
+      ansible.builtin.command:
+        cmd: a2enmod cgid
+        creates: /etc/apache2/mods-enabled/cgid.load
+      when: utility_nut_cgi
+      notify: Restart Apache
+
+    - name: nut-cgi | Apache running
+      ansible.builtin.systemd:
+        name: apache2
+        enabled: true
+        state: started
+      when: utility_nut_cgi
+
+  post_tasks:
+    - name: Flush handlers
+      ansible.builtin.meta: flush_handlers
+
+    - name: Verify | Queues enabled and shared
+      ansible.builtin.command:
+        argv:
+          - lpoptions
+          - -p
+          - "{{ item.name }}"
+      register: queue_opts
+      loop: "{{ utility_printers }}"
+      loop_control:
+        label: "{{ item.name }}"
+      changed_when: false
+      failed_when: >-
+        queue_opts.rc != 0
+        or 'printer-is-shared=true' not in queue_opts.stdout
+        or 'printer-is-accepting-jobs=true' not in queue_opts.stdout
+
+    - name: Verify | Every UPS reports a status
+      ansible.builtin.command:
+        argv:
+          - upsc
+          - "{{ item.name }}@localhost"
+          - ups.status
+      register: ups_status
+      loop: "{{ nut_ups }}"
+      loop_control:
+        label: "{{ item.name }}"
+      # The driver needs a few seconds after a restart to read the device.
+      until: ups_status.rc == 0
+      retries: 10
+      delay: 3
+      changed_when: false
+
+    # upsmon is listed as a client of a UPS only after a successful LOGIN, which
+    # NUT 2.8 refuses without valid credentials and the `upsmon` role.
+    - name: Verify | upsmon logged in to every UPS
+      ansible.builtin.command:
+        argv:
+          - upsc
+          - -c
+          - "{{ item.name }}@localhost"
+      register: ups_clients
+      loop: "{{ nut_ups }}"
+      loop_control:
+        label: "{{ item.name }}"
+      until: ups_clients.stdout_lines | select('match', '^(127\\.0\\.0\\.1|::1)$') | list | length > 0
+      retries: 10
+      delay: 3
+      changed_when: false
+
+    - name: Verify | CUPS and NUT reachable from the network
+      delegate_to: localhost
+      become: false
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host }}"
+        port: "{{ item }}"
+        timeout: 10
+      loop:
+        - 631
+        - 3493
+
+    - name: Verify | UPS status
+      ansible.builtin.debug:
+        msg: "{{ ups_status.results | map(attribute='item.name') | zip(ups_status.results | map(attribute='stdout')) | map('join', ': ') | list }}"
+
+  handlers:
+    # The enumerator regenerates the nut-driver@ units from ups.conf before the
+    # drivers, upsd and upsmon are restarted in dependency order.
+    - name: Restart NUT
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: restarted
+      loop:
+        - nut-driver-enumerator.service
+        - nut-driver.target
+        - nut-server.service
+        - nut-monitor.service
+
+    - name: Restart Apache
+      ansible.builtin.systemd:
+        name: apache2
+        state: restarted

@@ -1,0 +1,34 @@
+---
+# First-start settings for openHop; the image merges its own defaults underneath. The live
+# copy is config.yaml in the config volume, which the web UI edits: changing this file does
+# nothing after the first start. ../README.md fills in the two passwords.
+repeater:
+  node_name: W01
+  # Listen only: no repeating, no adverts, no replies to discovery. W00 covers this area.
+  mode: monitor
+  send_advert_interval_hours: 0
+  allow_discovery: false
+  # The default is in the container's home directory, which an image update discards, and
+  # the node would come back as a stranger to the mesh.
+  identity_file: /etc/openhop_repeater/identity.key
+  security:
+    admin_password: "@ADMIN_PASSWORD@"
+    guest_password: "@GUEST_PASSWORD@"
+# Same as W00 (US, 910.525 MHz). Two-byte path hashes.
+radio_type: modem_usb
+modem_usb:
+  port: /dev/openhop-modem
+  baudrate: 921600
+  lbt_enabled: true
+  lbt_max_attempts: 5
+radio:
+  frequency: 910525000
+  bandwidth: 62500
+  spreading_factor: 7
+  coding_rate: 5
+  tx_power: 22
+  sync_word: 0x12
+mesh:
+  path_hash_mode: 1
+plugins:
+  enabled: false

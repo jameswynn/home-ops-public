@@ -1,0 +1,265 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/monitoring.coreos.com/prometheusrule_v1.json
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: node-maintenance
+  namespace: kube-system
+spec:
+  groups:
+    # Longhorn-aware planned node maintenance: the alerts (#1709) for the gate
+    # that #1508 added. kured may only reboot a node once that node's
+    # node-maintenance-gate pod opens (core/kube-system/node-maintenance-gate,
+    # node-maintenance-gate.md). These rules say when a cycle did not finish, or
+    # when something went around the gate. Runbook:
+    # troubleshooting.md#longhorn-aware-planned-node-maintenance
+    #
+    # What a normal cycle looks like, measured on 2026-12-26 to 12-28 (window
+    # 02:00-05:00 CLUSTER_TZ, one node per night):
+    #
+    #   - the gate turns Longhorn scheduling off on the node and evicts its
+    #     replicas: 14-70m, at most 2h (CYCLE_TIMEOUT_SECONDS).
+    #   - kured cordons, drains, reboots and uncordons: 4-5m. It never forces a
+    #     reboot (forceReboot: false), and leaves Longhorn's instance-manager
+    #     running until the reboot itself (drainPodSelector).
+    #   - the slot is released once Longhorn has been healthy for 10m.
+    #
+    # The thresholds were set in September 2026, before the gate, from cycles that
+    # took 15-20m and degraded 20-55 volumes for up to 25m. They still sit above a
+    # normal cycle.
+    #
+    # Two notes on the metrics, because the obvious signals are not all real:
+    #
+    #   - `evictionRequested` (the nodes.longhorn.io spec field a Longhorn-aware
+    #     workflow would set) is *not exported*. Longhorn publishes node
+    #     conditions, not spec fields, and kube-state-metrics' custom-resource
+    #     support covers only Longhorn's Replica CRD here.
+    #     The closest honest proxy is the allowScheduling condition, which an
+    #     eviction request implies — Longhorn requires scheduling off on the node
+    #     first. See LonghornNodeSchedulingDisabledTooLong.
+    #   - `longhorn_volume_robustness` on 1.11 is a *state-labelled 0/1* series
+    #     (105 volumes x 4 states = 420 series, exactly one of each set to 1),
+    #     not the old numeric 1/2/3 encoding. Hence the {state="degraded"} == 1
+    #     form used below.
+    #
+    # `node_boot_time_seconds` is filtered to job="node-exporter" throughout:
+    # heimdall (the OVH VPS, job="vps-node") also exports it, and it is not a
+    # cluster node, not Flux-managed, and not part of any maintenance window.
+    - name: node-maintenance.rules
+      rules:
+        # A drain/reboot cycle that is not finishing. kured cordons before
+        # draining and uncordons once the node is back, so cordon duration is the
+        # cheapest measure of "is the reboot still in progress", and it needs no
+        # metric kured does not already export.
+        #
+        # The instance-manager clause is what makes this Longhorn-aware rather
+        # than a generic cordon watchdog. Matching created_by_kind="InstanceManager"
+        # (not a pod-name regex, which changes with every instance-manager hash)
+        # says the node still holds live replica engines: cordoned *and* still
+        # storage-resident is the deadlock #1508 describes — replicas can neither
+        # be rebuilt onto it nor evacuated off it.
+        #
+        # 30m against a normal 4-5m, and drainTimeout is 15m.
+        - alert: NodeMaintenanceDrainStalled
+          annotations:
+            summary: >-
+              Node {{ $labels.node }} has been cordoned for over 30m with its Longhorn instance-manager still resident.
+            description: >-
+              kured normally cordons, drains, reboots and uncordons a node in
+              about 5m. Past 30m that is not completing: a drain is blocked, the
+              node did not come back from the reboot, or it was cordoned by hand
+              and left. kured never forces a reboot, so a blocked drain waits.
+              While the node stays cordoned, no other node can start
+              maintenance. Check `kubectl -n kube-system logs -l
+              app.kubernetes.io/name=kured --tail=100` for the drain it is stuck
+              on, and uncordon only once the node is back and healthy. Do not
+              force the drain or delete Longhorn's PodDisruptionBudget: that can
+              take the last copy of a volume offline.
+            runbook_url: https://forge.wynning.tech/james/home-ops/src/branch/main/troubleshooting.md#nodemaintenancedrainstalled
+          expr: |
+            (max by (node) (kube_node_spec_unschedulable) == 1)
+            and on (node)
+            (max by (node) (kube_pod_info{namespace="longhorn-system", created_by_kind="InstanceManager"}) == 1)
+          for: 30m
+          labels:
+            severity: warning
+
+        # Longhorn scheduling left switched off on a node. This is the only
+        # exported signal for the evacuation half of a maintenance cycle:
+        # evictionRequested has no metric, but the gate sets it together with
+        # allowScheduling: false, so a node sitting here is either mid-evacuation
+        # or wearing the leftovers of an abandoned one.
+        #
+        # Either way the cluster is quietly running against a smaller replica
+        # target than it thinks: replica-soft-anti-affinity=false means Longhorn
+        # will not double up replicas on the remaining nodes, so anything
+        # degraded stays degraded until scheduling comes back. No other alert
+        # sees that, which is the reason for this one.
+        #
+        # Aggregated with `max by (node)` so the longhorn-manager pod that
+        # exports a given node's status can be rescheduled without the label
+        # change resetting the 2h timer. 2h is the gate's own cycle timeout, after
+        # which it puts both settings back; normal cycles take 14-70m.
+        - alert: LonghornNodeSchedulingDisabledTooLong
+          annotations:
+            summary: >-
+              Longhorn scheduling has been disabled on node {{ $labels.node }} for over 2h.
+            description: >-
+              Longhorn will not place or rebuild replicas on this node. The
+              maintenance gate turns scheduling off and requests eviction before a
+              reboot, and undoes both within 2h, so this is a leftover or was set
+              by hand. It keeps the gate shut for every other node. See who holds
+              the slot with `kubectl -n kube-system get lease
+              node-maintenance-gate -o jsonpath='{.spec.holderIdentity}'`. If it is
+              not this node, turn scheduling back on and clear evictionRequested;
+              the runbook has the command.
+            runbook_url: https://forge.wynning.tech/james/home-ops/src/branch/main/troubleshooting.md#longhornnodeschedulingdisabledtoolong
+          expr: |
+            max by (node) (longhorn_node_status{condition="allowScheduling"}) == 0
+          for: 2h
+          labels:
+            severity: warning
+
+        # Volumes still degraded long after the reboot that degraded them. The
+        # gate holds every other node until they recover, without a time limit, so
+        # this is what tells a person that recovery is stuck.
+        #
+        # The changes(node_boot_time_seconds[2h]) clause is the load-bearing part
+        # and is what separates a controlled maintenance recovery from an
+        # unrelated volume incident. Measured on the retained 13d: scoped to the
+        # 2h after a reboot, degraded volumes clear within 25m and this rule
+        # fires zero times. The *same* threshold without the reboot clause fires
+        # on 2026-09-01 11:57 for 125m — a bulk snapshot/backup event with no node
+        # maintenance anywhere near it, which is exactly the false positive the
+        # scoping exists to avoid.
+        #
+        # 40m therefore means recovery has already overrun the observed worst
+        # case.
+        - alert: LonghornMaintenanceRecoveryStalled
+          annotations:
+            summary: >-
+              {{ $value }} Longhorn volume(s) have been degraded for 40m following a planned node reboot.
+            description: >-
+              Replica rebuilds after a maintenance reboot normally finish within
+              25 minutes; these have not. The maintenance gate keeps kured from
+              rebooting another node until they do, but it does not stop a k3s
+              upgrade or a manual drain, so don't start either. Find what is not
+              progressing: longhorn_engine_rebuild_progress for
+              rebuilds that have stalled mid-percentage, and the longhorn-manager
+              logs for FailedRebuilding, FailedStartingSnapshotPurge, or "replica
+              is not in mode WO".
+            runbook_url: https://forge.wynning.tech/james/home-ops/src/branch/main/troubleshooting.md#longhornmaintenancerecoverystalled
+          expr: |
+            (count(longhorn_volume_robustness{state="degraded"} == 1) > 0)
+            and on ()
+            (count(changes(node_boot_time_seconds{job="node-exporter"}[2h]) > 0) > 0)
+          for: 40m
+          labels:
+            severity: warning
+
+        # A second node rebooted while volumes from the first were still degraded.
+        # The gate exists to prevent this, so it means something went around it: a
+        # k3s upgrade Plan, a manual reboot or a crash. Before the gate, a run of
+        # these is how 2026-08-20 turned four sequential reboots into a
+        # cluster-wide rebuild storm.
+        #
+        # `for: 10m` rather than on a single sample: both reboots have to still be
+        # inside the 1h window for the count to exceed 1, so a brief overlap at
+        # the edge of the window is not worth waking up for.
+        #
+        # Two *unplanned* reboots in an hour also land here. That is deliberate —
+        # the consequence for Longhorn is identical and worse, and the cordon
+        # history (or its absence) tells the two apart in seconds.
+        - alert: NodeMaintenanceRebootOverlappedRecovery
+          annotations:
+            summary: >-
+              {{ $value }} nodes rebooted within the last hour while Longhorn volumes were still degraded.
+            description: >-
+              A node was rebooted on top of another node's unfinished replica
+              rebuild. The maintenance gate prevents this for kured, so the reboot
+              came from somewhere else: a k3s upgrade Plan, a manual reboot or a
+              crash. Stop any upgrade that is running, hold the kured lock (see the
+              runbook), and let the rebuilds finish before a third node goes. Check
+              `max_over_time(kube_node_spec_unschedulable[1h])`: if the nodes were
+              never cordoned, they were rebooted by hand or crashed.
+            runbook_url: https://forge.wynning.tech/james/home-ops/src/branch/main/troubleshooting.md#nodemaintenancerebootoverlappedrecovery
+          expr: |
+            (count(changes(node_boot_time_seconds{job="node-exporter"}[1h]) > 0) > 1)
+            and on ()
+            (count(longhorn_volume_robustness{state="degraded"} == 1) > 0)
+          for: 10m
+          labels:
+            severity: warning
+
+        # The OS came back but Longhorn did not. The Kubernetes-Ready clause is
+        # what makes this a *recovery* signal instead of a duplicate of
+        # LonghornNodeDown (core/longhorn-system): a node that is down is down and
+        # is already covered, whereas a node the kubelet calls Ready while
+        # Longhorn calls it not-ready is a node whose instance-manager, kernel
+        # modules or mount propagation did not survive the reboot. Every replica
+        # on it is unusable and nothing else says so.
+        #
+        # `min by (node)` collapses the condition_reason label, which Longhorn
+        # rewrites as the reason changes and which would otherwise leave two
+        # series for one node mid-transition.
+        #
+        # 15m: the single occurrence in the retained window (nidavellir,
+        # condition_reason="KubernetesNodePressure") was shorter than that, so
+        # this fires zero times on it. Transient pressure is not the target.
+        - alert: LonghornNodeUnhealthyWhileNodeReady
+          annotations:
+            summary: >-
+              Longhorn reports node {{ $labels.node }} not ready for 15m while Kubernetes reports it Ready.
+            description: >-
+              The node is up and scheduling pods, but Longhorn cannot use it —
+              after a maintenance reboot this usually means the instance-manager
+              did not come back, or a node condition (kernel modules, multipathd,
+              mount propagation, disk pressure) is failing. Every replica on this
+              node counts as lost until it clears, so further node maintenance is
+              unsafe while it is firing. Get the reason with `kubectl -n
+              longhorn-system get nodes.longhorn.io {{ $labels.node }} -o
+              jsonpath='{.status.conditions}'`, then look at the instance-manager
+              pod on that node.
+            runbook_url: https://forge.wynning.tech/james/home-ops/src/branch/main/troubleshooting.md#longhornnodeunhealthywhilenodeready
+          expr: |
+            (min by (node) (longhorn_node_status{condition="ready"}) == 0)
+            and on (node)
+            (kube_node_status_condition{condition="Ready", status="true"} == 1)
+          for: 15m
+          labels:
+            severity: warning
+
+        # A reboot that is not happening. kured_reboot_required goes 1 when
+        # unattended-upgrades lands (~12:00-13:00 UTC). The gate lets about one
+        # node through per night, so a node that is flagged alone clears in about
+        # 20h, but when one update flags every node the last ones wait for days:
+        # after the libc6 update of 2026-12-25 this fired on three nodes that were
+        # only waiting for their turn. So it also requires that no node booted in
+        # the last 36h: reboots on consecutive nights are at most 27h apart.
+        #
+        # The 36h are in the expression, not in `for`, so a Prometheus restart
+        # doesn't reset them. The count (200 of 216 samples, so gaps up to about
+        # 2.5h) makes sure the node was seen flagged all that time: without it, a
+        # new node, an empty Prometheus or a long gap would fire within minutes.
+        # `max by (node)` because a kured pod restart changes `pod` and `instance`.
+        # If the boot time metric is missing for over an hour, it fires as if no
+        # node had rebooted.
+        - alert: KuredRebootPendingTooLong
+          annotations:
+            summary: >-
+              Node {{ $labels.node }} has needed a reboot for over 36h, and no node has rebooted in that time.
+            description: >-
+              One node should reboot per night, in the 02:00-05:00 window, and
+              none did. The maintenance gate is shut or kured is stuck: read
+              `kubectl -n kube-system logs -l
+              app.kubernetes.io/name=node-maintenance-gate --tail=20 --prefix` for
+              the reason. Don't reboot the node by hand before you know it.
+            runbook_url: https://forge.wynning.tech/james/home-ops/src/branch/main/troubleshooting.md#kuredrebootpendingtoolong
+          expr: |
+            min_over_time((max by (node) (kured_reboot_required))[36h:10m]) == 1
+            and count_over_time((max by (node) (kured_reboot_required))[36h:10m]) >= 200
+            unless on ()
+            (time() - max(max_over_time(node_boot_time_seconds{job="node-exporter", namespace="monitoring"}[1h])) < 36 * 3600)
+          for: 15m
+          labels:
+            severity: warning

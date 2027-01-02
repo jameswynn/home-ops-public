@@ -1,0 +1,77 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/kustomize.toolkit.fluxcd.io/kustomization_v1.json
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: &app forgejo
+  namespace: &namespace dev
+spec:
+  targetNamespace: *namespace
+  interval: 30m
+  retryInterval: 1m
+  timeout: 3m
+  path: ./apps/dev/forgejo/app
+  components:
+    - ../../../../components/dragonfly
+    - ../../../../components/anubis
+    - ../../../../components/kopiur
+    - ../../../../components/bucket-backup
+  postBuild:
+    substitute:
+      APP: *app
+      APP_NAMESPACE: *namespace
+      ANUBIS_TARGET: http://forgejo-http.dev.svc.cluster.local:3000
+      # Forgejo is the highest-traffic anubis target here; 256Mi is tight.
+      ANUBIS_MEM_LIMIT: 384Mi
+      ANUBIS_EPHEM_LIMIT: 200Mi
+      # Static PV pvc-data-forgejo (Retain, 40Gi); the component's PVC is
+      # create-only, so it never touches the existing claim and this capacity
+      # only sizes a restored claim. Blobs moved to garage-nas S3 (#2897), so
+      # ~800 MiB remains (git 636M, indexers 144M); default hourly cron again.
+      KOPIUR_CLAIM: data-forgejo
+      KOPIUR_CAPACITY: 5Gi
+      # Nightly B2 mirror of the `forgejo` Garage bucket (attachments,
+      # packages, LFS, avatars, actions logs/artifacts, repo-archive). Git
+      # repos are on the PVC and covered by kopiur, not by this job.
+      # Source keys: the GarageKey's generated Secret (app/garage.yaml).
+      BUCKET_BACKUP_SCHEDULE: "30 7 * * *"
+      # No history yet: start high (postgresql's 14d peak was 224Mi) and
+      # size down after a week of runs rather than risk an OOM.
+      BUCKET_BACKUP_MEMORY: 512Mi
+      BUCKET_BACKUP_MEMORY_LIMIT: 1024Mi
+      BUCKET_BACKUP_SOURCE_BUCKET: forgejo
+      BUCKET_BACKUP_DESTINATION_BUCKET: wynn-forgejo
+      BUCKET_BACKUP_SOURCE_SECRET: forgejo-garage
+      BUCKET_BACKUP_BWS_ITEM: forgejo
+      BUCKET_BACKUP_B2_ACCESS_KEY_FIELD: FORGEJO_BACKBLAZE_ACCESS_KEY
+      BUCKET_BACKUP_B2_SECRET_KEY_FIELD: FORGEJO_BACKBLAZE_SECRET_KEY
+  prune: true
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+    namespace: flux-system
+  wait: false
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/kustomize.toolkit.fluxcd.io/kustomization_v1.json
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: &app forgejo-runner
+  namespace: &namespace dev
+spec:
+  targetNamespace: *namespace
+  interval: 30m
+  retryInterval: 1m
+  timeout: 3m
+  dependsOn:
+    - name: forgejo
+  path: ./apps/dev/forgejo/runner
+  postBuild:
+    substitute:
+      APP: *app
+  prune: true
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+    namespace: flux-system
+  wait: false

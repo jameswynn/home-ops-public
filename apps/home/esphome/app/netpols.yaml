@@ -1,0 +1,21 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/cilium.io/ciliumnetworkpolicy_v2.json
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: esphome-ingress
+spec:
+  description: The dashboard can reflash every ESP device and has no login of its own; only the envoy-internal pods, which enforce forward-auth, may reach it (#2072).
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: esphome
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            app.kubernetes.io/name: envoy
+            gateway.envoyproxy.io/owning-gateway-name: envoy-internal
+            "k8s:io.kubernetes.pod.namespace": networking
+      toPorts:
+        - ports:
+            - port: "6052"
+              protocol: TCP

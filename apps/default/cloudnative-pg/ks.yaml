@@ -1,0 +1,86 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/kustomize.toolkit.fluxcd.io/kustomization_v1.json
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: &app cloudnative-pg
+  namespace: &namespace default
+spec:
+  targetNamespace: *namespace
+  interval: 30m
+  retryInterval: 1m
+  timeout: 3m
+  path: ./apps/default/cloudnative-pg/app
+  prune: true
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+    namespace: flux-system
+  wait: true
+  healthChecks:
+    - apiVersion: helm.toolkit.fluxcd.io/v2
+      kind: HelmRelease
+      name: *app
+      namespace: *namespace
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/kustomize.toolkit.fluxcd.io/kustomization_v1.json
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: &app barman-cloud
+  namespace: &namespace default
+spec:
+  targetNamespace: *namespace
+  interval: 30m
+  retryInterval: 1m
+  timeout: 3m
+  path: ./apps/default/cloudnative-pg/barman
+  prune: true
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+    namespace: flux-system
+  wait: false
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/kustomize.toolkit.fluxcd.io/kustomization_v1.json
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: &app cloudnative-pg-cluster
+  namespace: &namespace default
+spec:
+  targetNamespace: *namespace
+  interval: 30m
+  retryInterval: 1m
+  timeout: 3m
+  dependsOn:
+    - name: cloudnative-pg
+  path: ./apps/default/cloudnative-pg/cluster
+  # Nightly mirror of the whole `postgresql` Garage bucket to B2. The bucket
+  # is shared: it holds the barman archive (base backups + WAL) of every CNPG
+  # cluster, not just this one: immich, memini, kritika and gotosocial too.
+  # Those clusters get their offsite copy from this job, so don't narrow it
+  # to this cluster's prefix or remove it with this cluster.
+  components:
+    - ../../../../components/bucket-backup
+  postBuild:
+    substitute:
+      APP: postgresql
+      BUCKET_BACKUP_SOURCE_BUCKET: postgresql
+      BUCKET_BACKUP_DESTINATION_BUCKET: wynn-postgres
+      BUCKET_BACKUP_MEMORY: 384Mi
+      BUCKET_BACKUP_MEMORY_LIMIT: 768Mi
+      BUCKET_BACKUP_BWS_ITEM: postgresql-garage
+      # ExternalSecret-owned (the GarageKey imports from it), not
+      # operator-generated, hence the non-default key names.
+      BUCKET_BACKUP_SOURCE_SECRET: postgresql-garage
+      BUCKET_BACKUP_SOURCE_ACCESS_KEY_FIELD: GARAGE_ACCESS_KEY
+      BUCKET_BACKUP_SOURCE_SECRET_KEY_FIELD: GARAGE_SECRET_KEY
+      BUCKET_BACKUP_B2_ACCESS_KEY_FIELD: POSTGRESQL_BACKBLAZE_ACCESS_KEY
+      BUCKET_BACKUP_B2_SECRET_KEY_FIELD: POSTGRESQL_BACKBLAZE_SECRET_KEY
+  prune: true
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+    namespace: flux-system
+  wait: false

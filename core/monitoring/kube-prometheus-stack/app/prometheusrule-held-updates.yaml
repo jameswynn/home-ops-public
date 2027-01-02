@@ -1,0 +1,64 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/monitoring.coreos.com/prometheusrule_v1.json
+#
+# systemd and open-iscsi are held back from automatic upgrades on the k3s nodes
+# (ansible/playbooks/prepare.yaml), because upgrading them restarts services that
+# Longhorn volumes depend on. Someone has to install their security updates, so
+# someone has to be told.
+#
+# node_held_security_update comes from ansible/files/held-security-updates-metric.sh,
+# run hourly by a systemd timer on each node and read by node-exporter's textfile
+# collector.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: held-updates-rules
+spec:
+  groups:
+    - name: held-updates.rules
+      rules:
+        - alert: HeldSecurityUpdatePending
+          expr: |
+            max by (instance, package) (node_held_security_update) == 1
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} has a {{ $labels.package }} security update waiting"
+            description: >-
+              {{ $labels.package }} is held back from automatic upgrades, because
+              upgrading it can cut off the node's Longhorn volumes. Install it by
+              hand on a drained node, one node at a time.
+            runbook_url: https://forge.wynning.tech/james/home-ops/src/branch/main/troubleshooting.md#heldsecurityupdatepending
+
+        # The metric is a file on disk: if the timer stops, the last value is
+        # served forever.
+        - alert: HeldSecurityUpdateCheckStale
+          expr: |
+            time() - max by (instance) (node_textfile_mtime_seconds{file=~".*/held-security-updates\\.prom"}) > 3 * 3600
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} stopped checking for held security updates"
+            description: >-
+              held-security-updates.prom on {{ $labels.instance }} has not been
+              rewritten for over three hours. Check `systemctl status
+              held-security-updates-metric.service` there.
+            runbook_url: https://forge.wynning.tech/james/home-ops/src/branch/main/troubleshooting.md#heldsecurityupdatepending
+
+        # The file was never written, or node-exporter lost its textfile flag.
+        # The namespace label leaves out the NAS, which shares the job name.
+        - alert: HeldSecurityUpdateMetricMissing
+          expr: |
+            up{job="node-exporter", namespace="monitoring"} == 1 unless on (instance) node_held_security_update
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.instance }} is not reporting held security updates"
+            description: >-
+              node-exporter on {{ $labels.instance }} is up but exports no
+              node_held_security_update. On a new node, run `task ansible:prepare --
+              --limit {{ $labels.instance }} --tags unattended`.
+            runbook_url: https://forge.wynning.tech/james/home-ops/src/branch/main/troubleshooting.md#heldsecurityupdatepending

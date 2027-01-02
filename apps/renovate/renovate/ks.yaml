@@ -1,0 +1,66 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/kustomize.toolkit.fluxcd.io/kustomization_v1.json
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: &app renovate
+  namespace: &namespace renovate
+spec:
+  targetNamespace: *namespace
+  interval: 30m
+  retryInterval: 1m
+  timeout: 3m
+  path: ./apps/renovate/renovate/app
+  prune: true
+  postBuild:
+    substitute:
+      APP: *app
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+    namespace: flux-system
+  wait: false
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/kustomize.toolkit.fluxcd.io/kustomization_v1.json
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: &app renovate-jobs
+  namespace: &namespace renovate
+spec:
+  targetNamespace: *namespace
+  interval: 30m
+  retryInterval: 1m
+  timeout: 3m
+  path: ./apps/renovate/renovate/jobs
+  prune: true
+  components:
+    - ../../../../components/dragonfly
+    - ../../../../components/volume-claim
+  postBuild:
+    substitute:
+      APP: *app
+      VOLUME_CLAIM: renovate-jobs-dragonfly
+  # Keep the lookup cache across pod restarts. Renovate serves stale results from
+  # it when a registry is down; with an empty cache the same outage aborts every
+  # run (2026-12-28, galaxy.ansible.com). The PVC is a separate object because the
+  # operator ignores persistentVolumeClaimSpec on an existing instance. The fixed
+  # dbfilename makes each snapshot overwrite the last instead of piling up.
+  patches:
+    - target:
+        group: dragonflydb.io
+        kind: Dragonfly
+      patch: |
+        - op: add
+          path: /spec/args/-
+          value: --dbfilename=dump
+        - op: add
+          path: /spec/snapshot
+          value:
+            cron: "*/30 * * * *"
+            existingPersistentVolumeClaimName: renovate-jobs-dragonfly
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+    namespace: flux-system
+  wait: false

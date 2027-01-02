@@ -1,0 +1,22 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/postgresql.cnpg.io/scheduledbackup_v1.json
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: postgres
+  namespace: default
+spec:
+  # Weekly, Sunday 00:00 UTC (6-field cron, seconds first). Base backups are
+  # ~14GB compressed (2026-12) and the 14d recovery window kept ~9 of them,
+  # filling the shared postgresql bucket. WAL covers the days between, so
+  # recovery stays 14d (3 base backups, 14-21d of WAL kept: see
+  # objectstore.yaml); a restore replays up to 7d of WAL.
+  # CNPGBackupStale (prometheusrule.yaml) allows 8d for this cluster.
+  schedule: "0 0 0 * * 0"
+  immediate: true
+  backupOwnerReference: self
+  cluster:
+    name: postgres
+  method: plugin
+  pluginConfiguration:
+    name: barman-cloud.cloudnative-pg.io

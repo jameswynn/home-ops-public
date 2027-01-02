@@ -1,0 +1,33 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/cilium.io/ciliumnetworkpolicy_v2.json
+# envoy-towonel believes the PROXY v2 header on every connection, so any pod that
+# can reach it can claim any client IP. Only the towonel agent may connect.
+# Kubelet probes (19002, 19003) are not listed: Cilium always admits the local host.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: envoy-towonel
+spec:
+  endpointSelector:
+    matchLabels:
+      gateway.envoyproxy.io/owning-gateway-name: envoy-towonel
+  ingress:
+    # Pod ports: Envoy Gateway maps the listeners' 80 and 443 to 10080 and 10443.
+    - fromEndpoints:
+        - matchLabels:
+            app.kubernetes.io/name: towonel-agent
+      toPorts:
+        - ports:
+            - port: "10080"
+              protocol: TCP
+            - port: "10443"
+              protocol: TCP
+
+    - fromEndpoints:
+        - matchLabels:
+            app.kubernetes.io/name: prometheus
+            "k8s:io.kubernetes.pod.namespace": monitoring
+      toPorts:
+        - ports:
+            - port: "19001"
+              protocol: TCP

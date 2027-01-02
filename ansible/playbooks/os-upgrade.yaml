@@ -1,0 +1,488 @@
+---
+# In-place Ubuntu LTS upgrade (24.04 -> 26.04) of k3s nodes, one node at a time.
+# jotunheim (installed on 26.04, kernel 7.0) proved the target; everything 26.04
+# needs is in prepare.yaml, which this playbook re-runs on each node before the
+# node takes workloads again.
+#
+# Per node: gates -> kured lock -> (masters) etcd snapshot -> drain -> apt
+# full-upgrade -> do-release-upgrade -> reboot -> prepare.yaml (+ gvisor.yaml) ->
+# verify -> uncordon -> wait until every Longhorn volume is healthy -> unlock.
+# Any failure stops the run with the node cordoned (re-cordoned if this run had
+# already uncordoned it) and kured still locked, so nothing reboots it while you
+# look. Rerunning resumes: a node already on 26.04 that is still cordoned or
+# holds this playbook's kured lock skips straight to prepare/verify/release.
+#
+# Gates, re-checked before every node (they wait, then fail):
+#   - every attached Longhorn volume healthy; every node Ready, none cordoned
+#   - no Kustomization/HelmRelease not Ready; etcd healthy (/readyz/etcd)
+# The 2026-12-22 k3s upgrade outage is why the Longhorn gate exists: draining the
+# next node while volumes were still rebuilding left 30 with one replica.
+#
+# The node must already run k3s >= v1.36.8: older k3s bundles a containerd
+# without the kernel-7.0 AppArmor fix (prepare.yaml's workaround would only land
+# after k3s had started on the new kernel).
+#
+# Usage (--limit is required; several nodes run in inventory order, so pass one
+# node per run to choose the order and soak in between):
+#   task ansible:os-upgrade -- --limit nidavellir
+#   task ansible:os-upgrade -- --limit nidavellir --tags gates   # read-only preflight
+# Each node asks for confirmation once its gates pass; -e os_upgrade_confirm=false
+# skips that (non-interactive runs).
+
+- hosts:
+    - master
+    - worker
+  become: true
+  gather_facts: true
+  serial: 1
+  any_errors_fatal: true
+  vars:
+    os_upgrade_from: "24.04"
+    os_upgrade_to: "26.04"
+    os_upgrade_confirm: true
+    # Interpreter discovery picks the versioned binary (24.04: python3.12) and the
+    # fact cache keeps it; 26.04 replaces it with python3.14, so polling the
+    # async do-release-upgrade and every later task would fail on the old path.
+    ansible_python_interpreter: /usr/bin/python3
+    kubectl_env:
+      KUBECONFIG: "{{ playbook_dir }}/../../kubeconfig"
+    kured_lock_key: weave.works/kured-node-lock
+    kured_lock: '{"nodeID":"os-upgrade-{{ inventory_hostname }}"}'
+    longhorn_unhealthy_jq: >-
+      [.items[] | select(.status.state == "attached" and .status.robustness != "healthy")
+      | .metadata.name] | join(" ")
+  tasks:
+    - name: OS upgrade | Require an explicit --limit
+      ansible.builtin.assert:
+        that: ansible_limit is defined
+        fail_msg: "Pass --limit <node>; this playbook never targets every node implicitly"
+      run_once: true
+      tags: [always]
+
+    # Read as JSON (argv, no shell quoting) and parsed here, so lock names with
+    # dots and JSONPath quoting never pass through the command module's parser.
+    - name: State | Read the node
+      ansible.builtin.command:
+        argv: [kubectl, get, node, "{{ inventory_hostname }}", -o, json]
+      delegate_to: localhost
+      become: false
+      environment: "{{ kubectl_env }}"
+      register: node_state
+      changed_when: false
+      check_mode: false
+      tags: [always]
+
+    - name: State | Read kured's lock
+      ansible.builtin.command:
+        argv: [kubectl, -n, kube-system, get, ds, kured, -o, json]
+      delegate_to: localhost
+      become: false
+      environment: "{{ kubectl_env }}"
+      register: kured_state
+      changed_when: false
+      check_mode: false
+      tags: [always]
+
+    - name: State | Decide fresh upgrade, resume or skip
+      ansible.builtin.set_fact:
+        node_kubelet: "{{ (node_state.stdout | from_json).status.nodeInfo.kubeletVersion }}"
+        node_cordoned: "{{ (node_state.stdout | from_json).spec.unschedulable | default(false) | bool }}"
+        kured_holder: "{{ (kured_state.stdout | from_json).metadata.annotations[kured_lock_key] | default('') }}"
+      tags: [always]
+
+    - name: State | Resume an interrupted upgrade
+      ansible.builtin.set_fact:
+        os_upgrade_resume: >-
+          {{ ansible_facts['distribution_version'] == os_upgrade_to
+             and (node_cordoned | bool or kured_holder == kured_lock) }}
+      tags: [always]
+
+    - name: OS upgrade | Skip nodes already done
+      ansible.builtin.meta: end_host
+      when: ansible_facts['distribution_version'] == os_upgrade_to and not os_upgrade_resume | bool
+      tags: [always]
+
+    - name: OS upgrade | Refuse anything but Ubuntu {{ os_upgrade_from }} (or a resume)
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['distribution'] == 'Ubuntu'
+          - ansible_facts['distribution_version'] == os_upgrade_from or os_upgrade_resume | bool
+          # Same rule as prepare.yaml's AppArmor task: fixed in v1.36.8+ on 1.36
+          # and v1.37.4+ from 1.37 (v1.37.0-v1.37.3 are not).
+          - >-
+            k3s_semver is version('1.37.4', '>=')
+            or (k3s_semver is version('1.36.8', '>=') and k3s_semver is version('1.37.0', '<'))
+        fail_msg: >-
+          {{ inventory_hostname }} runs {{ ansible_facts['distribution'] }}
+          {{ ansible_facts['distribution_version'] }} with k3s {{ node_kubelet }};
+          needs Ubuntu {{ os_upgrade_from }} and k3s v1.36.8+ (1.36) or v1.37.4+
+      vars:
+        k3s_semver: "{{ node_kubelet | regex_replace('^v', '') | regex_replace('\\+.*$', '') }}"
+      tags: [always]
+
+    # ------------------------------------------------------------------ gates
+    # Skipped on a resume: this node being down is what degraded the volumes, and
+    # the post-uncordon wait below covers their recovery.
+    - name: Gate | Every attached Longhorn volume healthy
+      ansible.builtin.shell: >-
+        set -o pipefail;
+        kubectl -n longhorn-system get volumes.longhorn.io -o json
+        | jq -r '{{ longhorn_unhealthy_jq }}'
+      args:
+        executable: /bin/bash
+      delegate_to: localhost
+      become: false
+      environment: "{{ kubectl_env }}"
+      register: gate_longhorn
+      until: gate_longhorn.rc == 0 and gate_longhorn.stdout == ''
+      retries: 60
+      delay: 30
+      changed_when: false
+      check_mode: false
+      when: not os_upgrade_resume | bool
+      tags: [gates]
+
+    # On a resume this node is expected to be cordoned; every other node is not.
+    - name: Gate | Every node Ready and schedulable
+      ansible.builtin.shell: >-
+        set -o pipefail;
+        kubectl get nodes -o json | jq -r --arg self '{{ inventory_hostname if os_upgrade_resume | bool else "" }}'
+        '[.items[] | select(.metadata.name != $self)
+        | select(.spec.unschedulable == true
+                 or ([.status.conditions[] | select(.type == "Ready") | .status][0] != "True"))
+        | .metadata.name] | join(" ")'
+      args:
+        executable: /bin/bash
+      delegate_to: localhost
+      become: false
+      environment: "{{ kubectl_env }}"
+      register: gate_nodes
+      until: gate_nodes.rc == 0 and gate_nodes.stdout == ''
+      retries: 20
+      delay: 30
+      changed_when: false
+      check_mode: false
+      tags: [gates]
+
+    - name: Gate | Every Kustomization and HelmRelease Ready
+      ansible.builtin.shell: >-
+        set -o pipefail;
+        kubectl get kustomizations.kustomize.toolkit.fluxcd.io,helmreleases.helm.toolkit.fluxcd.io
+        -A -o json | jq -r '[.items[]
+        | select(([.status.conditions[]? | select(.type == "Ready") | .status][0]) != "True")
+        | "\(.kind)/\(.metadata.namespace)/\(.metadata.name)"] | join(" ")'
+      args:
+        executable: /bin/bash
+      delegate_to: localhost
+      become: false
+      environment: "{{ kubectl_env }}"
+      register: gate_flux
+      until: gate_flux.rc == 0 and gate_flux.stdout == ''
+      retries: 20
+      delay: 30
+      changed_when: false
+      check_mode: false
+      tags: [gates]
+
+    - name: Gate | etcd healthy
+      ansible.builtin.command: kubectl get --raw /readyz/etcd
+      delegate_to: localhost
+      become: false
+      environment: "{{ kubectl_env }}"
+      register: gate_etcd
+      until: gate_etcd.rc == 0 and gate_etcd.stdout == 'ok'
+      retries: 10
+      delay: 15
+      changed_when: false
+      check_mode: false
+      tags: [gates]
+
+    - name: Gate | Confirm
+      ansible.builtin.pause:
+        prompt: >-
+          Gates passed. {{ 'Resume finishing' if os_upgrade_resume | bool else 'Upgrade' }}
+          {{ inventory_hostname }}
+          ({{ 'master' if inventory_hostname in groups['master'] else 'worker' }})
+          on Ubuntu {{ os_upgrade_to }} now? Enter continues, Ctrl-C then A aborts
+      when: os_upgrade_confirm | bool
+
+    # ---------------------------------------------------------------- upgrade
+    - name: Upgrade {{ inventory_hostname }}
+      vars:
+        uncordoned: false
+      block:
+        # kured is held by hand the same way its prometheus rules describe. Re-read
+        # just before writing, then write with that resourceVersion: if kured (or
+        # anyone) changed the DaemonSet in between, the API rejects the patch.
+        - name: Lock | Re-read kured's lock
+          ansible.builtin.command:
+            argv: [kubectl, -n, kube-system, get, ds, kured, -o, json]
+          delegate_to: localhost
+          become: false
+          environment: "{{ kubectl_env }}"
+          register: kured_now
+          changed_when: false
+
+        - name: Lock | Refuse a lock held by someone else
+          ansible.builtin.assert:
+            that: holder in ['', kured_lock]
+            fail_msg: "kured lock is held: {{ holder }}"
+          vars:
+            holder: "{{ (kured_now.stdout | from_json).metadata.annotations[kured_lock_key] | default('') }}"
+
+        - name: Lock | Take kured's lock (optimistic, resourceVersion-checked)
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - -n
+              - kube-system
+              - patch
+              - ds
+              - kured
+              - --type=merge
+              - -p
+              - >-
+                {{ {'metadata': {'resourceVersion': (kured_now.stdout | from_json).metadata.resourceVersion,
+                                 'annotations': {kured_lock_key: kured_lock}}} | to_json }}
+          delegate_to: localhost
+          become: false
+          environment: "{{ kubectl_env }}"
+          when: (kured_now.stdout | from_json).metadata.annotations[kured_lock_key] | default('') != kured_lock
+          changed_when: true
+
+        - name: Etcd | Snapshot before upgrading a master
+          ansible.builtin.command: >-
+            k3s etcd-snapshot save --name pre-os-upgrade-{{ inventory_hostname }}
+          when: inventory_hostname in groups['master'] and not os_upgrade_resume | bool
+          changed_when: true
+
+        # Longhorn's block-for-eviction-if-contains-last-replica holds the drain
+        # until any volume's last healthy replica has been rebuilt elsewhere.
+        # Harmless on a resume (already cordoned; evicts anything that crept on).
+        - name: Drain | Cordon and drain
+          ansible.builtin.command: >-
+            kubectl drain {{ inventory_hostname }} --ignore-daemonsets
+            --delete-emptydir-data --force --grace-period=60 --timeout=1800s
+          delegate_to: localhost
+          become: false
+          environment: "{{ kubectl_env }}"
+          changed_when: true
+
+        - name: Release upgrade
+          when: not os_upgrade_resume | bool
+          block:
+            # do-release-upgrade refuses to start with pending updates or a pending reboot.
+            - name: Packages | Full upgrade on {{ os_upgrade_from }}
+              ansible.builtin.apt:
+                upgrade: dist
+                update_cache: true
+                autoremove: true
+
+            - name: Packages | Check for a pending reboot
+              ansible.builtin.stat:
+                path: /var/run/reboot-required
+              register: reboot_required
+
+            - name: Packages | Reboot onto the updated {{ os_upgrade_from }} kernel
+              ansible.builtin.reboot:
+                reboot_timeout: 1800
+              when: reboot_required.stat.exists
+
+            - name: Release | Offer LTS releases only
+              ansible.builtin.lineinfile:
+                path: /etc/update-manager/release-upgrades
+                regexp: '^Prompt='
+                line: Prompt=lts
+
+            # Non-interactive frontend keeps local config files (dpkg --force-confold)
+            # and disables third-party apt sources; gvisor.yaml restores its own below.
+            - name: Release | do-release-upgrade to {{ os_upgrade_to }}
+              ansible.builtin.command: do-release-upgrade -f DistUpgradeViewNonInteractive
+              environment:
+                DEBIAN_FRONTEND: noninteractive
+              async: 7200
+              poll: 60
+              changed_when: true
+
+            - name: Release | Read the installed release
+              ansible.builtin.shell: . /etc/os-release && echo "$VERSION_ID"
+              register: release_after
+              changed_when: false
+
+            - name: Release | Assert the upgrade landed
+              ansible.builtin.assert:
+                that: release_after.stdout == os_upgrade_to
+                fail_msg: "{{ inventory_hostname }} reports {{ release_after.stdout }} after do-release-upgrade"
+
+        # Outside the block so a resume interrupted between do-release-upgrade and
+        # this reboot (still on the old kernel) reboots too.
+        - name: Release | Reboot into {{ os_upgrade_to }}
+          ansible.builtin.reboot:
+            reboot_timeout: 1800
+          when: not os_upgrade_resume | bool or ansible_facts['kernel'] is version('7.0', '<')
+
+        # Drops the cached discovered_interpreter_python (python3.12) so the child
+        # prepare.yaml / gvisor.yaml runs rediscover on 26.04.
+        - name: Verify | Clear cached facts from {{ os_upgrade_from }}
+          ansible.builtin.meta: clear_facts
+
+        - name: Verify | Refresh facts
+          ansible.builtin.setup:
+            gather_subset: [min, kernel]
+
+        # Cilium 1.20 loads its datapath with CO-RE; without BTF new pods get no
+        # network (what retired niflheim).
+        - name: Verify | Kernel BTF present
+          ansible.builtin.stat:
+            path: /sys/kernel/btf/vmlinux
+          register: kernel_btf
+
+        - name: Verify | Kernel and BTF
+          ansible.builtin.assert:
+            that:
+              - ansible_facts['kernel'] is version('7.0', '>=')
+              - kernel_btf.stat.exists
+            fail_msg: "kernel {{ ansible_facts['kernel'] }}, BTF present: {{ kernel_btf.stat.exists }}"
+
+        - name: Verify | Node Ready
+          ansible.builtin.command: >-
+            kubectl wait --for=condition=Ready node/{{ inventory_hostname }} --timeout=600s
+          delegate_to: localhost
+          become: false
+          environment: "{{ kubectl_env }}"
+          changed_when: false
+
+        # Run as child playbooks so serial: 1 still covers them: the node must
+        # carry prepare.yaml's 26.04 fixes (nfsv4 directory_delegations=N above
+        # all, Longhorn RWX breaks without it) before it is uncordoned.
+        - name: Host config | prepare.yaml
+          ansible.builtin.command:
+            cmd: >-
+              ansible-playbook -i {{ inventory_file }}
+              playbooks/prepare.yaml --limit {{ inventory_hostname }}
+            chdir: "{{ playbook_dir }}/.."
+          delegate_to: localhost
+          become: false
+          changed_when: true
+
+        - name: Host config | gvisor.yaml (restores its apt source)
+          ansible.builtin.command:
+            cmd: >-
+              ansible-playbook -i {{ inventory_file }}
+              playbooks/gvisor.yaml --limit {{ inventory_hostname }}
+            chdir: "{{ playbook_dir }}/.."
+          delegate_to: localhost
+          become: false
+          when: inventory_hostname in groups['gvisor']
+          changed_when: true
+
+        - name: Verify | NFS directory delegations off
+          ansible.builtin.shell: >-
+            p=/sys/module/nfsv4/parameters/directory_delegations;
+            [ ! -e "$p" ] || [ "$(cat "$p")" = N ]
+          changed_when: false
+
+        # k3s >= v1.36.8 is asserted up front, so its containerd carries the
+        # kernel-7.0 fix from the first boot: any denial since boot is real.
+        - name: Verify | No AppArmor signal denials since boot
+          ansible.builtin.shell: >-
+            set -o pipefail;
+            journalctl -k -b | grep -c 'apparmor="DENIED" operation="signal"' || true
+          args:
+            executable: /bin/bash
+          register: apparmor_denials
+          failed_when: apparmor_denials.stdout | int > 0
+          changed_when: false
+
+        - name: Verify | Cilium agent healthy and BGP established
+          ansible.builtin.shell: >-
+            set -o pipefail;
+            p=$(kubectl -n kube-system get pods -l k8s-app=cilium
+            --field-selector spec.nodeName={{ inventory_hostname }} -o name);
+            kubectl -n kube-system exec "$p" -c cilium-agent -- cilium-dbg status --brief
+            && kubectl -n kube-system exec "$p" -c cilium-agent -- cilium-dbg bgp peers
+            | grep -q established
+          args:
+            executable: /bin/bash
+          delegate_to: localhost
+          become: false
+          environment: "{{ kubectl_env }}"
+          register: cilium_ok
+          until: cilium_ok.rc == 0
+          retries: 20
+          delay: 15
+          changed_when: false
+
+        - name: Verify | Longhorn node Ready
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - -n
+              - longhorn-system
+              - get
+              - nodes.longhorn.io
+              - "{{ inventory_hostname }}"
+              - -o
+              - jsonpath={.status.conditions[?(@.type=="Ready")].status}
+          delegate_to: localhost
+          become: false
+          environment: "{{ kubectl_env }}"
+          register: longhorn_node
+          until: longhorn_node.stdout == 'True'
+          retries: 20
+          delay: 15
+          changed_when: false
+
+        - name: Release node | Uncordon
+          ansible.builtin.command: kubectl uncordon {{ inventory_hostname }}
+          delegate_to: localhost
+          become: false
+          environment: "{{ kubectl_env }}"
+          changed_when: true
+
+        - name: Release node | Remember the uncordon for rescue
+          ansible.builtin.set_fact:
+            uncordoned: true
+
+        - name: Release node | Wait until every attached Longhorn volume is healthy
+          ansible.builtin.shell: >-
+            set -o pipefail;
+            kubectl -n longhorn-system get volumes.longhorn.io -o json
+            | jq -r '{{ longhorn_unhealthy_jq }}'
+          args:
+            executable: /bin/bash
+          delegate_to: localhost
+          become: false
+          environment: "{{ kubectl_env }}"
+          register: recovered
+          until: recovered.rc == 0 and recovered.stdout == ''
+          retries: 120
+          delay: 30
+          changed_when: false
+
+        - name: Release node | Drop kured's lock
+          ansible.builtin.command: >-
+            kubectl -n kube-system annotate ds kured {{ kured_lock_key }}-
+          delegate_to: localhost
+          become: false
+          environment: "{{ kubectl_env }}"
+          changed_when: true
+
+      rescue:
+        - name: Failed | Re-cordon a node this run had uncordoned
+          ansible.builtin.command: kubectl cordon {{ inventory_hostname }}
+          delegate_to: localhost
+          become: false
+          environment: "{{ kubectl_env }}"
+          when: uncordoned | bool
+          changed_when: true
+
+        - name: Failed | Stop with the node cordoned and kured locked
+          ansible.builtin.fail:
+            msg: >-
+              {{ inventory_hostname }} failed at "{{ ansible_failed_task.name }}".
+              If it was drained it stays cordoned, and kured's lock stays as it was
+              (this run's is {{ kured_lock }}). Fix the cause and rerun with the
+              same --limit: a node already on {{ os_upgrade_to }} resumes at
+              prepare/verify. To abandon instead, uncordon it and run
+              `kubectl -n kube-system annotate ds kured {{ kured_lock_key }}-`.

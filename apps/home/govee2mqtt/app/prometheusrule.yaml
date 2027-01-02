@@ -1,0 +1,30 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/monitoring.coreos.com/prometheusrule_v1.json
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: govee2mqtt-rules
+  namespace: home
+spec:
+  groups:
+    - name: govee2mqtt.rules
+      rules:
+        - alert: Govee2mqttCpuSpin
+          # wez/govee2mqtt#749: after an MQTT broker restart, libmosquitto's
+          # "mosquitto loop" thread can come back spinning on select()/read()
+          # EAGAIN at a full core, forever. Bridging keeps working, so probes
+          # pass; only a pod restart clears it. Normal usage is ~7m (max 9m
+          # over 7d) and the spin is ~950m, so 250m separates them cleanly.
+          expr: |
+            sum by (namespace, pod) (
+              rate(container_cpu_usage_seconds_total{namespace="home", pod=~"govee2mqtt-.*", container="app"}[5m])
+            ) > 0.25
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: >-
+              govee2mqtt pod {{ $labels.pod }} is using {{ $value | humanize }} CPU cores
+              (libmosquitto reconnect busy-loop, wez/govee2mqtt#749).
+            description: >-
+              Remediation: kubectl -n home rollout restart deployment/govee2mqtt

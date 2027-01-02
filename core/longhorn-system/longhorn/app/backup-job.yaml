@@ -1,0 +1,21 @@
+---
+apiVersion: longhorn.io/v1beta2
+kind: RecurringJob
+metadata:
+  name: backup
+  namespace: longhorn-system
+spec:
+  # 00:30 local (Longhorn uses America/Chicago). At 0 1 the 47-73m run ended
+  # past 02:00 on 7/15 nights (2026-11-17..12-01), overlapping the NAS's
+  # Hyper Backup Immich -> B2 task (02:00) on the same disks and kured's
+  # 02:00-05:00 reboot window. Worst case now ends ~01:45. The B2 mirror
+  # (bucket-backup, 0 6) must stay after this.
+  cron: "30 0 * * *"
+  task: "backup"
+  groups:
+    - default
+  retain: 2
+  concurrency: 2
+  labels:
+    type: 'full'
+    schedule: 'daily'

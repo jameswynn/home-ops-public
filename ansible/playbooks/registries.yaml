@@ -1,0 +1,61 @@
+---
+# Manage /etc/rancher/k3s/registries.yaml: Spegel for everything ("*"), with the
+# zot pull-through cache as the next endpoint for the registries it proxies.
+# k3s only reads registries.yaml at startup, so changed nodes are restarted one at a time.
+# A node without k3s yet (k3s-agent.yaml renders this before installing) is not restarted.
+# k3s-agent.yaml imports this play for workers only via `registries_hosts`.
+- hosts: "{{ registries_hosts | default('master:worker') }}"
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  tasks:
+    - name: Registries | Check whether k3s is installed
+      ansible.builtin.stat:
+        path: /usr/local/bin/k3s
+      register: k3s_binary
+
+    - name: Registries | Render /etc/rancher/k3s/registries.yaml
+      ansible.builtin.copy:
+        dest: /etc/rancher/k3s/registries.yaml
+        owner: root
+        group: root
+        mode: "0600"
+        backup: true
+        content: |
+          # Managed by ansible (playbooks/registries.yaml) - do not edit on the node.
+          mirrors:
+            "*":
+          {% for upstream in k3s_registry_zot_upstreams %}
+            {{ upstream }}:
+              endpoint:
+                - {{ k3s_registry_zot_endpoint }}
+              rewrite:
+                "^(.*)$": "{{ upstream }}/$1"
+          {% endfor %}
+          configs:
+          {% for registry, auth in k3s_registry_auth.items() %}
+            {{ registry }}:
+              auth:
+                username: {{ auth.username | to_json }}
+                password: {{ auth.password | to_json }}
+          {% endfor %}
+      notify: Restart k3s
+
+  handlers:
+    - name: Restart k3s
+      ansible.builtin.systemd:
+        name: "{{ 'k3s' if inventory_hostname in groups['master'] else 'k3s-agent' }}"
+        state: restarted
+      when: k3s_binary.stat.exists
+
+    - name: Wait for node Ready
+      ansible.builtin.command: >-
+        kubectl wait --for=condition=Ready node/{{ inventory_hostname }} --timeout=300s
+      delegate_to: localhost
+      become: false
+      environment:
+        KUBECONFIG: "{{ playbook_dir }}/../../kubeconfig"
+      changed_when: false
+      when: k3s_binary.stat.exists
+      listen: Restart k3s

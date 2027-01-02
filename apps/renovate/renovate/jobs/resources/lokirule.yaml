@@ -1,0 +1,27 @@
+---
+groups:
+  - name: renovate
+    rules:
+      # Renovate exits 0 when a registry or API failure aborts a run, so the Job
+      # is Complete and KubeJobFailed stays quiet. This looks at each repository's
+      # latest run only and clears as soon as one gets through. 26h spans the gap
+      # between two daily runs.
+      - alert: RenovateRunAborted
+        expr: |
+          last_over_time(
+            {namespace="renovate", container="renovate"}
+              |= `"msg":"Repository finished"`
+              | json repository="repository", result="result"
+              | label_format aborted=`{{ if eq .result "external-host-error" }}1{{ else }}0{{ end }}`
+              | unwrap aborted [26h]
+          ) by (repository) == 1
+        for: 1h
+        labels:
+          severity: warning
+          category: logs
+        annotations:
+          summary: "Renovate gets no updates for {{ $labels.repository }}: its last run was aborted"
+          description: >-
+            A registry or API that Renovate looks versions up in returned an error
+            (external-host-error), which stops the run for the whole repository.
+          runbook_url: https://forge.wynning.tech/james/home-ops/src/branch/main/troubleshooting.md#renovaterunaborted

@@ -1,0 +1,27 @@
+---
+# `hx web` runs on baldur, not in the cluster. This Service has no selector; the
+# EndpointSlice below points it at the desktop. Same shape as lmstudio-proxy.
+apiVersion: v1
+kind: Service
+metadata:
+  name: hx
+spec:
+  ports:
+    - name: http
+      port: 8422
+      targetPort: 8422
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: hx
+  labels:
+    kubernetes.io/service-name: hx
+addressType: IPv4
+ports:
+  - name: http
+    port: 8422
+    protocol: TCP
+endpoints:
+  - addresses:
+      - 10.10.2.244

@@ -1,0 +1,22 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/gateway.networking.k8s.io/httproute_v1.json
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: hx
+  annotations:
+    # Runs on a desktop that may be off; that is not an outage.
+    gatus.home-operations.com/enabled: "false"
+spec:
+  # Internal only: whoever logs in can run commands on baldur. hx has its own login token.
+  parentRefs:
+    - name: envoy-internal
+      namespace: networking
+  hostnames:
+    - hx.${SECRET_INTERNAL_DOMAIN}
+  # The event streams stay open. The cluster-wide BackendTrafficPolicy has no request
+  # timeout, and hx sends something every 15 seconds, so nothing is needed here.
+  rules:
+    - backendRefs:
+        - name: hx
+          port: 8422

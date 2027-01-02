@@ -1,0 +1,163 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.wynning.tech/source.toolkit.fluxcd.io/ocirepository_v1.json
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: cilium
+spec:
+  interval: 5m
+  layerSelector:
+    mediaType: application/vnd.cncf.helm.chart.content.v1.tar+gzip
+    operation: copy
+  ref:
+    # 1.20 is the first release e2e-tested against Kubernetes 1.35/1.36, so it
+    # must land before k3s moves to 1.36 (1.18 was tested only to 1.33). Reached
+    # one minor at a time via 1.19. Requires Gateway API >= v1.6.1 (installed:
+    # v1.6.1 experimental). Our CNI configs still request spec 0.3.1.
+    tag: 1.20.6
+  # Official upstream OCI chart: the home-operations charts-mirror stopped
+  # mirroring cilium in Jan 2026 once cilium began publishing its own chart
+  url: oci://quay.io/cilium/charts/cilium
+---
+# yaml-language-server: $schema=https://raw.githubusercontent.com/fluxcd-community/flux2-schemas/main/helmrelease-helm-v2.json
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: cilium
+spec:
+  interval: 1h
+  chartRef:
+    kind: OCIRepository
+    name: cilium
+  install:
+    remediation:
+      retries: -1
+  upgrade:
+    cleanupOnFail: true
+    remediation:
+      retries: 3
+  values:
+    policyAuditMode: false
+    autoDirectNodeRoutes: true
+    # policyEnforcementMode: "never" # Migration: Disable policy enforcement
+    bpf:
+      policyMapMax: 32768
+      # Cilium's program on eno1 drops VLAN-tagged frames unless the VLAN's
+      # sub-interface is one of its devices, and it only adopts a device that
+      # has an IP. `vlan300` (Multus macvlan parent) must have none (issue
+      # 2065), so let its tag through explicitly or every multus-iot pod loses
+      # its IoT leg ("VLAN traffic disallowed by VLAN filter" in
+      # `cilium-dbg bpf metrics list`).
+      vlanBypass: [300]
+      # masquerade: true
+      # # Ref: https://github.com/siderolabs/talos/issues/10002
+      # hostLegacyRouting: true
+    bgpControlPlane:
+      enabled: true
+    cni:
+      # Required for pairing with Multus CNI
+      exclusive: false
+      # For initial migration
+      customConf: true
+      uninstall: false
+    cgroup:
+      automount:
+        enabled: false
+      hostRoot: /sys/fs/cgroup
+    # NOTE: devices might need to be set if you have more than one active NIC on your hosts
+    # devices: eno+ eth+
+    dashboards:
+      enabled: true
+    endpointRoutes:
+      enabled: true
+    envoy:
+      rollOutPods: true
+      prometheus:
+        serviceMonitor:
+          enabled: true
+    gatewayAPI:
+      enabled: true
+    hubble:
+      enabled: true
+      # peerService:
+      #   clusterDomain: cluster.local
+      relay:
+        enabled: true
+        rollOutPods: true
+      ui:
+        enabled: true
+        rollOutPods: true
+      export:
+        static:
+          allowList:
+            - '{"verdict":["AUDIT","DROPPED"]}'
+      # metrics:
+      #   enabled:
+      #   - dns:query;ignoreAAAA
+      #   - drop
+      #   - tcp
+      #   - flow
+      #   - icmp
+      #   - http
+    ipam:
+      mode: kubernetes
+    ipv4NativeRoutingCIDR: 10.42.0.0/15
+    # k3s's supervisor load balancer: every node (server and agent) proxies
+    # 127.0.0.1:6444 to all apiservers, so Cilium has no dependency on the
+    # kube-vip VIP (10.1.0.10). Agent and operator are hostNetwork. Note :6443
+    # on agent nodes is NOT the apiserver.
+    k8sServiceHost: 127.0.0.1
+    k8sServicePort: 6444
+    kubeProxyReplacement: true
+    directRoutingSkipUnreachable: true
+    kubeProxyReplacementHealthzBindAddr: 0.0.0.0:10256
+    l2announcements:
+      enabled: true
+    loadBalancer:
+      algorithm: maglev
+      mode: dsr
+    localRedirectPolicy: true
+    operator:
+      # tolerations: []
+      dashboards:
+        enabled: true
+      prometheus:
+        enabled: true
+        serviceMonitor:
+          enabled: true
+      # replicas: 1
+      rollOutPods: true
+    prometheus:
+      enabled: true
+      serviceMonitor:
+        enabled: true
+        trustCRDsExist: true
+    # cilium-agent p95 across nodes: 176m-318m (busiest node 318m).
+    # Request only — no limit, the dataplane must not be CPU-throttled.
+    resources:
+      requests:
+        cpu: 250m
+    rollOutCiliumPods: true
+    routingMode: native
+    securityContext:
+      capabilities:
+        ciliumAgent:
+          - CHOWN
+          - KILL
+          - NET_ADMIN
+          - NET_RAW
+          - IPC_LOCK
+          - SYS_ADMIN
+          - SYS_RESOURCE
+          - PERFMON
+          - BPF
+          - DAC_OVERRIDE
+          - FOWNER
+          - SETGID
+          - SETUID
+        cleanCiliumState:
+          - NET_ADMIN
+          - SYS_ADMIN
+          - SYS_RESOURCE
+    socketLB:
+      hostNamespaceOnly: true
